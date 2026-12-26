@@ -1,4 +1,4 @@
-package com.cosm.ingestion;
+package xyz.walk8243.cosm.ingestion;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;

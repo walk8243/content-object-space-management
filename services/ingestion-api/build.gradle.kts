@@ -4,7 +4,7 @@ plugins {
 	id("io.spring.dependency-management") version "1.1.7"
 }
 
-group = "com.cosm"
+group = "xyz.walk8243.cosm"
 version = "0.0.1-SNAPSHOT"
 description = "COSM Ingestion API"
 
