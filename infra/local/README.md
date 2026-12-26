@@ -59,11 +59,11 @@ Copy-Item infra/local/.env.example infra/local/.env
 
 ```bash
 docker compose -f infra/local/compose.yaml up -d
+docker compose -f infra/local/compose.yaml logs -f emulator-init
 docker compose -f infra/local/compose.yaml ps -a
-docker compose -f infra/local/compose.yaml logs emulator-init
 ```
 
-`postgres` と `pubsub-emulator` が `healthy`、`gcs-emulator` が `running`、`emulator-init` が `exited (0)` になっていれば起動完了です。
+`emulator-init` のログに `All emulator resources are initialized.` が出力され、`ps -a` で `postgres` と `pubsub-emulator` が `healthy`、`gcs-emulator` が `running`、`emulator-init` が `exited (0)` になっていれば起動完了です。
 
 ### 初期化のべき等性確認（再実行）
 
@@ -87,7 +87,7 @@ docker compose -f infra/local/compose.yaml down -v
 
 ## 疎通確認手順
 
-※ Windows PowerShell では `curl` が `Invoke-WebRequest` のエイリアスになっているため、`curl.exe` を使用してください。
+※ 以下の HTTP 例は bash 向けです。Windows PowerShell では `curl` が `Invoke-WebRequest` のエイリアスになっているため、`curl.exe` を使用し、行継続記号 `\` を除いて 1 行で実行してください（PowerShell 5.1 では JSON 内の `"` を `\"` でエスケープするか PowerShell 7 以降を使用してください）。
 
 ### 1. PostgreSQL（Cloud SQL 相当）
 
@@ -105,7 +105,7 @@ docker compose -f infra/local/compose.yaml exec -T postgres psql -U cosm -d cosm
 curl -fsS "http://localhost:4443/storage/v1/b?project=cosm-local"
 ```
 
-オブジェクトのアップロード（PUT）→ 取得（GET）→ 削除（DELETE）:
+オブジェクトのアップロード（POST）→ 取得（GET）→ 削除（DELETE）:
 
 ```bash
 # Upload (JSON API media upload)
@@ -142,7 +142,7 @@ curl -fsS -X POST \
 # Pull（レスポンスの ackId を確認）
 curl -fsS -X POST \
   -H "Content-Type: application/json" \
-  -d '{"maxMessages":1}' \
+  -d '{"maxMessages":1,"returnImmediately":true}' \
   "http://localhost:8085/v1/projects/cosm-local/subscriptions/cosm-conversion-jobs-worker:pull"
 
 # Acknowledge（<ACK_ID> を Pull 応答の値に置換）

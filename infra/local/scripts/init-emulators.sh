@@ -33,7 +33,7 @@ wait_for_url() {
   elapsed=0
 
   log "Waiting for ${name} (${url}) ..."
-  while ! curl -fsS -o /dev/null "${url}"; do
+  while ! curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null "${url}"; do
     if [ "${elapsed}" -ge "${WAIT_TIMEOUT_SECONDS}" ]; then
       fail "Timed out after ${WAIT_TIMEOUT_SECONDS}s waiting for ${name} (${url})"
     fi
@@ -67,7 +67,7 @@ ensure_gcs_bucket() {
   bucket="$1"
   url="${GCS_EMULATOR_URL}/storage/v1/b?project=${GCP_PROJECT_ID}"
   status="$(
-    curl -sS -o "${RESP_FILE}" -w '%{http_code}' \
+    curl -sS --connect-timeout 5 --max-time 15 -o "${RESP_FILE}" -w '%{http_code}' \
       -X POST "${url}" \
       -H 'Content-Type: application/json' \
       -d "{\"name\":\"${bucket}\"}"
@@ -79,7 +79,7 @@ ensure_pubsub_topic() {
   topic="$1"
   url="${PUBSUB_EMULATOR_URL}/v1/projects/${GCP_PROJECT_ID}/topics/${topic}"
   status="$(
-    curl -sS -o "${RESP_FILE}" -w '%{http_code}' \
+    curl -sS --connect-timeout 5 --max-time 15 -o "${RESP_FILE}" -w '%{http_code}' \
       -X PUT "${url}" \
       -H 'Content-Type: application/json' \
       -d '{}'
@@ -92,7 +92,7 @@ ensure_pubsub_subscription() {
   subscription="$2"
   url="${PUBSUB_EMULATOR_URL}/v1/projects/${GCP_PROJECT_ID}/subscriptions/${subscription}"
   status="$(
-    curl -sS -o "${RESP_FILE}" -w '%{http_code}' \
+    curl -sS --connect-timeout 5 --max-time 15 -o "${RESP_FILE}" -w '%{http_code}' \
       -X PUT "${url}" \
       -H 'Content-Type: application/json' \
       -d "{\"topic\":\"projects/${GCP_PROJECT_ID}/topics/${topic}\"}"
