@@ -1,5 +1,3 @@
-import Link from "next/link";
-
 const tiers = [
   {
     name: "Space（空間）",
@@ -46,12 +44,12 @@ export default function HomePage() {
       </section>
 
       <footer className="flex flex-wrap items-center gap-4 border-t border-zinc-200 pt-6 text-sm text-zinc-600 dark:border-zinc-800 dark:text-zinc-400">
-        <Link
+        <a
           href="/api/health"
           className="font-mono text-zinc-900 underline underline-offset-4 hover:text-zinc-600 dark:text-zinc-100 dark:hover:text-zinc-300"
         >
           GET /api/health
-        </Link>
+        </a>
         <span>ヘルスチェックエンドポイント</span>
       </footer>
     </main>
