@@ -17,8 +17,6 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class IngestionApiApplicationTests {
 
-	private final HttpClient httpClient = HttpClient.newHttpClient();
-
 	@LocalServerPort
 	private int port;
 
@@ -38,13 +36,29 @@ class IngestionApiApplicationTests {
 				.GET()
 				.build();
 
-		HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+		try (HttpClient httpClient = HttpClient.newHttpClient()) {
+			HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
-		assertEquals(200, response.statusCode(), () -> "Expected 200 OK for " + path);
-		assertTrue(
-				response.body().contains("\"status\":\"UP\""),
-				() -> "Expected status UP for " + path + ", got: " + response.body()
-		);
+			assertEquals(200, response.statusCode(), () -> "Expected 200 OK for " + path);
+			assertTrue(
+					response.body().contains("\"status\":\"UP\""),
+					() -> "Expected status UP for " + path + ", got: " + response.body()
+			);
+		}
+	}
+
+	@Test
+	void nonHealthActuatorEndpointIsNotExposed() throws IOException, InterruptedException {
+		HttpRequest request = HttpRequest.newBuilder()
+				.uri(URI.create("http://localhost:" + port + "/actuator/env"))
+				.GET()
+				.build();
+
+		try (HttpClient httpClient = HttpClient.newHttpClient()) {
+			HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+
+			assertEquals(404, response.statusCode(), "Expected /actuator/env to not be exposed");
+		}
 	}
 
 }
