@@ -2,15 +2,16 @@
 
 ![バナー](./docs/banner.jpg)
 
-COSMは「空間・物体・型」の3階層モデルでメディア資産を最適化する管理システムです。Next.jsとSpring Bootによる柔軟な入稿基盤に加え、パフォーマンスを追求したRust製変換ワーカーを搭載。非同期実行により、負荷の高い処理を分離し、任意のタイミングでの高速変換を実現します。配信層にはTypeScriptを採用し、S3互換ストレージとKubernetesを組み合わせることで、大規模運用に耐えうる極めて高いスケーラビリティを提供します。
+COSMは「空間・物体・型」の3階層モデルでメディア資産を最適化する管理システムです。Next.jsとSpring Bootによる柔軟な入稿基盤に加え、パフォーマンスを追求したRust製変換ワーカーを搭載。非同期実行により、負荷の高い処理を分離し、任意のタイミングでの高速変換を実現します。配信層にはRead専用のBun (TypeScript) サービスを採用し、Cloud Storage (GCS)（S3互換APIも備える高ポータビリティなオブジェクトストレージ）やCloud Pub/Sub（バックプレッシャー制御が可能なPull型メッセージキュー）、Google Kubernetes Engine (GKE) を組み合わせることで、大規模運用に耐えうる高いスケーラビリティを目指します。
 
 ## システム構成の基本方針
 
-1. **疎結合なマイクロサービス** : 各コンポーネントを独立させ、スケーリングや障害の影響範囲を最小化する。
-2. **イベント駆動型（Pullモデル）の非同期処理** : メディア変換という重い処理をPub/Subを介したPull型にすることで、ワーカー側の負荷制御（バックプレッシャー）と長時間処理の安定性を確保。
-3. **データ一貫性の分離** : メタデータ（PostgreSQL）と実ファイル（GCS）の整合性は、Ingestion APIが司令塔となって担保する。
+1. **疎結合なマイクロサービス** : 各コンポーネントを独立させ、スケーリングや障害の影響範囲を最小化する。特に一般ユーザーがアクセスする配信層（Bun Distribution Service）は Read 専用アプリケーションとして分離し、Write 権限を持つ入稿・管理系へ直接触れさせない。
+2. **イベント駆動型（Pullモデル）の非同期処理** : メディア変換という重い処理を Cloud Pub/Sub を介した Pull 型メッセージキューにすることで、ワーカー側の負荷制御（バックプレッシャー）と長時間処理・リトライの安定性を確保する。
+3. **データ一貫性と Write 責務の集約** : メタデータ（Cloud SQL: PostgreSQL）への **Write は Ingestion API に集約** し、実ファイル（Cloud Storage）との整合性を担保する。Conversion Worker および Virus Scan Worker 等の非同期ワーカーは DB へ直接書き込まず、完了・失敗イベントを Cloud Pub/Sub 経由で Ingestion API へ戻す。Distribution Service は Read 専用とする。
 4. **ポータビリティと開発効率** : 全コンポーネントをDocker化し、本番（GKE/GCP）と開発環境（Local/Emulator）で同一のロジックが動くようにする。
-5. **3階層（Space/Object/Type）による論理管理** : ストレージの物理パスとDBの論理構造を一致させ、運用の透明性を高める。
+5. **3階層（Space/Object/Type）による論理管理と不変パス** : DB の論理構造と Cloud Storage の物理パスを対応させつつ、リネーム耐性と再変換時の競合回避のため物理パスは**不変 ID ベース**（例: `/{space_id}/{object_id}/{type_name}/{job_id}/<filename>`）とする。
+6. **安全な入稿（署名付き URL ＋ 隔離バケット分離）** : 大容量ファイルは署名付き URL を用いて Quarantine（隔離用）バケットへ直接アップロードし、非同期ウイルススキャンを通過したファイルのみ本番（Verified）バケットへ移動する。Distribution Service には本番バケットの Read 権限のみ付与し、未スキャン・感染ファイルの誤配信を構造的に防ぐ。
 
 ## コンポーネント
 
@@ -19,12 +20,13 @@ COSMは「空間・物体・型」の3階層モデルでメディア資産を最
 |コンポーネント|技術スタック|主な責務|
 |---|---|---|
 |Web UI|Next.js|ユーザー/管理者向け画面。ファイルのアップロード指示、管理、変換リクエスト。|
-|Ingestion API|Spring Boot|システムの司令塔。メタデータ管理、GCSへの初回アップロード、変換ジョブのPub/Sub発行。|
-|Conversion Worker|Rust|高性能変換エンジン。Pub/SubからジョブをPullし、FFmpeg等を用いてメディアを変換。|
-|Distribution Service|Bun(TypeScript)|コンテンツ配信プロキシ。認証チェック、GCSへのセキュアなアクセス、スケーラブルな配信。|
-|Metadata Store|PostgreSQL|空間・物体・型のリレーション、各ファイルのメタデータ（JSONB形式）の永続化。|
-|Blob Storage|GCS|メディアファイル実体の保存先。S3互換モードまたはJSON APIを利用。|
-|Message Broker|Cloud Pub/Sub|IngestionからWorkerへジョブを伝達するためのメッセージ基盤。|
+|Ingestion API|Spring Boot|システムの司令塔（唯一の DB Write 窓口）。メタデータ管理、Quarantine バケット向け署名付き URL 発行、Virus Scan Worker / Conversion Worker からの結果イベント受信・DB 反映、変換ジョブの Cloud Pub/Sub 発行。|
+|Virus Scan Worker|ClamAV 等 (Container)|非同期ウイルススキャン。Quarantine バケットのオブジェクト作成イベントを契機にスキャンし、Clean なら本番（Verified）バケットへ移動・Quarantine から削除、Infected なら隔離/削除し、結果イベントを Cloud Pub/Sub へ Publish（DB 直接書き込みなし）。|
+|Conversion Worker|Rust|高性能変換エンジン。Cloud Pub/Sub からジョブを Pull し、本番（Verified）バケットから取得・FFmpeg 等で変換・再アップロードしたうえで、結果イベントを Cloud Pub/Sub へ Publish（DB 直接書き込みなし）。|
+|Distribution Service|Bun (TypeScript)|一般ユーザー向けの Read 専用コンテンツ配信プロキシ。認証・認可チェックと本番（Verified）バケットからのセキュアな配信を担当（本番バケットの Read 権限のみ保持）。※本番外部公開時は前段に CDN（Cloud CDN 等）を配置する想定（開発スコープ外）。|
+|Metadata Store|Cloud SQL (PostgreSQL)|空間・物体・型・変換ジョブのリレーション、および各ファイルのメタデータ（JSONB形式）の永続化。|
+|Object Storage|Cloud Storage (GCS)|メディアファイル実体の保存先。Quarantine（隔離用）バケットと本番（Verified）バケットを分離運用。**選定理由**: S3 互換 API（Interop）も備えポータビリティを確保しつつ、署名付き URL や GCP ネイティブのイベント通知と統合できるオブジェクトストレージ。|
+|Message Broker|Cloud Pub/Sub|Ingestion API と Conversion Worker 間でジョブ・結果イベントを伝達する基盤。**選定理由**: Pull 型のメッセージキューによりバックプレッシャー制御と非同期リトライを実現できるため。|
 
 ```mermaid
 graph TD
@@ -32,60 +34,83 @@ graph TD
     Admin((Admin))
 
     subgraph GCP [Google Cloud Platform]
-        Dist[Bun Distribution Service]
-        UI[Next.js WebUI]
-
-        API[Spring Boot Ingestion API]
-        Worker[Rust Conversion Worker]
+        subgraph GKE [Google Kubernetes Engine]
+            Dist[Bun Distribution Service<br/>Read Only]
+            UI[Next.js WebUI]
+            API[Spring Boot Ingestion API<br/>Write Coordinator]
+            Scanner[Virus Scan Worker<br/>ClamAV etc.]
+            Worker[Rust Conversion Worker]
+        end
 
         DB[(Cloud SQL: PostgreSQL)]
-        GCS[(Google Cloud Storage)]
+        GCS_Q[(Cloud Storage<br/>Quarantine)]
+        GCS[(Cloud Storage<br/>Verified)]
         PS[[Cloud Pub/Sub]]
     end
 
-    %% 接続関係：一般ユーザー（下から）
-    Dist -->|Access| User
+    %% 一般ユーザー（Read専用経路）
+    User -->|Request| Dist
+    Dist -->|Read| DB
+    Dist -->|Stream| GCS
 
-    %% 接続関係：管理者
+    %% 管理者（入稿・管理経路）
     Admin -->|Manage| UI
-    UI <-->|Control| API
+    UI <-->|Control / Signed URL| API
+    UI -->|Direct Upload| GCS_Q
 
-    %% GKE内部の連携
-    API -->|Job Publish| PS
-    PS <-. Pull Job .-> Worker
-    
-    %% ストレージ・DBへのアクセス
-    DB -->|Read| Dist
-    GCS -->|Stream| Dist
-    
-    API -->|Metadata| DB
-    API -->|Upload| GCS
-    
-    Worker <-->|Process| GCS
-    Worker -->|Status| DB
+    %% DB / ストレージ連携
+    API -->|Read / Write| DB
+    GCS_Q -.->|Object Event| Scanner
+    Scanner -->|Move if Clean| GCS
+    Worker <-->|Download / Upload| GCS
+
+    %% 非同期イベント連携（Cloud Pub/Sub）
+    Scanner -->|Publish Scan Result| PS
+    API -->|Publish Job| PS
+    PS -.->|Pull Job| Worker
+    Worker -->|Publish Result| PS
+    PS -.->|Result Event| API
 
     %% スタイリング
     style UI fill:#0070f3,color:#fff
     style API fill:#6db33f,color:#fff
+    style Scanner fill:#d93f0b,color:#fff
     style Worker fill:#dea584,color:#000
     style Dist fill:#000,color:#f9f1e1
     style DB fill:#336791,color:#fff
+    style GCS_Q fill:#fbbc04,color:#000
     style GCS fill:#4285f4,color:#fff
     style PS fill:#34a853,color:#fff
 ```
 
 ## 「空間・物体・型」のデータモデル設計
 
-|階層|単位|主な役割|
-|---|---|---|
-|空間 (Space)|チーム / プロジェクト|権限管理、クォータ制限、配信設定の分離。|
-|物体 (Object)|アセット ID|「ある一つの動画」や「ある一つの写真」という概念。論理的な一塊。|
-|型 (Type)|ファイル実体|original, hls_720p, thumbnail_png など、用途別の変換済みファイル。|
+|階層|単位|主な役割|状態管理|
+|---|---|---|---|
+|空間 (Space)|チーム / プロジェクト|権限管理、クォータ制限、配信設定の分離。|設定・クォータ状態|
+|物体 (Object)|アセット ID|「ある一つの動画」や「ある一つの写真」という概念。論理的な一塊。|ライフサイクル状態（例: `active` / `archived` / `deleted`）|
+|型 (Type)|ファイル実体|original, hls_720p, thumbnail_png など、用途別の変換済みファイル。|型・変換ジョブごとの変換ステータス（`pending` / `processing` / `ready` / `failed`）|
 
-## 変換処理 (Rust) の切り離し
+- 1 つの Object に対して複数の Type が紐づき、Type や再変換ジョブごとに個別のステータスを持つため、「サムネイルは完了したが 720p は失敗」のような部分成功状態を正確に表現できます。
+- Cloud Storage 上の物理パスは、Space 名変更などのリネーム耐性と再変換ジョブの衝突回避のため、**不変 ID ベース**で命名します。
+  - 例: `/{space_id}/{object_id}/{type_name}/{job_id}/<filename>`
 
-「遅延実行」と「任意のタイミングでの実行」を実現するため、Event-Driven Architecture を採用します。
+## 入稿・ウイルスチェック・変換処理の切り離し
 
-- 入稿時: Spring Boot が「物体」を作成し、 `status=pending` で DB 保存。同時に「変換要求」をキューへ送信。
-- Rust Worker: キューを監視。アイドル状態の Pod がジョブを拾い、S3 から素材を DL して変換、再度 S3 へ UP。完了後に DB の「型」情報を更新。
-- 任意実行: Web UI から特定の `object_id` に対して再度キューを飛ばすことで、いつでも再変換が可能。
+「遅延実行」と「任意のタイミングでの実行」、および安全な入稿を実現するため、Event-Driven Architecture を採用します。
+
+> **注記**: 署名付き URL・隔離バケット・非同期ウイルスチェック構成は **Phase 2（`phase:2-media`）** で導入予定です（Phase 1 は最小 E2E 疎通を優先）。
+
+1. **入稿申請＆直接アップロード**: Ingestion API (Spring Boot) が `Object`（例: `status=active`）と対象の `Type` / ジョブ（`status=pending`）を Cloud SQL へ保存し、Quarantine（隔離用）バケット向けの署名付き URL を発行。Web UI から Quarantine バケットへファイルを直接 PUT します（大容量バイナリで API を圧迫させない）。
+2. **非同期ウイルスチェック (Virus Scan Worker)**: Quarantine バケットのオブジェクト作成イベント（GCS Pub/Sub 通知 / Eventarc 等）を契機に ClamAV 等でスキャン。
+   - **Clean の場合**: 本番（Verified）バケットへ移動して Quarantine から削除し、スキャン完了イベントを Cloud Pub/Sub へ Publish。
+   - **Infected の場合**: Quarantine 上で隔離または削除し、感染検出イベントを Cloud Pub/Sub へ Publish。
+3. **状態反映＆変換ジョブ発行 (Ingestion API)**: Cloud Pub/Sub からスキャン結果イベントを受信して DB を更新。Clean の場合のみ、変換要求イベントを Cloud Pub/Sub へ Publish します。
+4. **変換実行 (Rust Worker)**: Cloud Pub/Sub の Pull 型サブスクリプションからジョブを取得。本番（Verified）バケットから素材をダウンロードして変換し、不変 ID パス（`/{space_id}/{object_id}/{type_name}/{job_id}/...`）へ再アップロードします。完了・失敗時は DB を直接更新せず、結果イベントを Cloud Pub/Sub へ Publish します。
+5. **変換結果反映 (Ingestion API)**: Cloud Pub/Sub から結果イベントを受信し、対象の `Type` / 変換ジョブのステータスを `ready` または `failed` に更新します。
+6. **任意実行**: Web UI から特定の `object_id` と対象 `type_name` に対して再度ジョブを投入することで、いつでも再変換・型追加が可能です。
+
+## 開発方針
+
+- **リポジトリ構成**: モノレポを採用します（具体的なディレクトリ構成は Phase 1 で決定予定）。
+- **開発フェーズと Issue 運用**: 学習・技術選定の楽しさを重視しつつ段階的に開発を進めるため、フェーズ分け（`phase:1-mvp` / `phase:2-media` / `phase:3-scale`）および設計規約を [AGENTS.md](./AGENTS.md) に定義しています。
