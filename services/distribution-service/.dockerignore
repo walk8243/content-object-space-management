@@ -8,3 +8,5 @@ README.md
 .env*
 dist
 coverage
+**/*.test.ts
+*.tsbuildinfo

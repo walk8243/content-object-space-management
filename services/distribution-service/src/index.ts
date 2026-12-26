@@ -25,8 +25,15 @@ function logError(event: string, error: unknown): void {
   );
 }
 
-const config = loadConfig();
-const server = startServer(config);
+let config: ReturnType<typeof loadConfig>;
+let server: ReturnType<typeof startServer>;
+try {
+  config = loadConfig();
+  server = startServer(config);
+} catch (error: unknown) {
+  logError("startup_failed", error);
+  process.exit(1);
+}
 
 logInfo("server_started", {
   host: config.host,
