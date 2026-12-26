@@ -8,7 +8,7 @@ RUN mkdir -p src \
   && printf 'pub fn _dummy() {}\n' > src/lib.rs \
   && printf 'fn main() {}\n' > src/main.rs \
   && cargo build --release --locked \
-  && rm -rf src target/release/conversion-worker* target/release/deps/*conversion_worker*
+  && rm -rf src target/release/conversion-worker* target/release/deps/*conversion_worker* target/release/.fingerprint/conversion-worker*
 
 COPY src ./src
 RUN cargo build --release --locked
