@@ -1,0 +1,84 @@
+name: cosm-local
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cosm}
+      POSTGRES_USER: ${POSTGRES_USER:-cosm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cosm_local_dev}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - cosm_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cosm} -d ${POSTGRES_DB:-cosm}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  gcs-emulator:
+    image: fsouza/fake-gcs-server:1.52.2
+    restart: unless-stopped
+    command:
+      - -scheme
+      - http
+      - -port
+      - "4443"
+      - -filesystem-root
+      - /storage
+      - -external-url
+      - http://localhost:${GCS_PORT:-4443}
+    ports:
+      - "${GCS_PORT:-4443}:4443"
+    volumes:
+      - cosm_gcs_data:/storage
+
+  pubsub-emulator:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    restart: unless-stopped
+    command:
+      - gcloud
+      - beta
+      - emulators
+      - pubsub
+      - start
+      - --project=${GCP_PROJECT_ID:-cosm-local}
+      - --host-port=0.0.0.0:8085
+    ports:
+      - "${PUBSUB_PORT:-8085}:8085"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8085/"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  emulator-init:
+    image: curlimages/curl:8.12.1
+    restart: "no"
+    depends_on:
+      gcs-emulator:
+        condition: service_started
+      pubsub-emulator:
+        condition: service_healthy
+    environment:
+      GCS_EMULATOR_URL: http://gcs-emulator:4443
+      PUBSUB_EMULATOR_URL: http://pubsub-emulator:8085
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-cosm-local}
+      GCS_BUCKET_QUARANTINE: ${GCS_BUCKET_QUARANTINE:-cosm-quarantine-local}
+      GCS_BUCKET_VERIFIED: ${GCS_BUCKET_VERIFIED:-cosm-verified-local}
+      PUBSUB_TOPIC_CONVERSION_JOBS: ${PUBSUB_TOPIC_CONVERSION_JOBS:-cosm-conversion-jobs}
+      PUBSUB_SUBSCRIPTION_CONVERSION_JOBS: ${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS:-cosm-conversion-jobs-worker}
+      PUBSUB_TOPIC_CONVERSION_RESULTS: ${PUBSUB_TOPIC_CONVERSION_RESULTS:-cosm-conversion-results}
+      PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS: ${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS:-cosm-conversion-results-ingestion}
+      WAIT_TIMEOUT_SECONDS: ${INIT_WAIT_TIMEOUT_SECONDS:-60}
+    volumes:
+      - ./scripts/init-emulators.sh:/scripts/init-emulators.sh:ro
+    entrypoint: ["sh", "/scripts/init-emulators.sh"]
+
+volumes:
+  cosm_postgres_data:
+  cosm_gcs_data:
