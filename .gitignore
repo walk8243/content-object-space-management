@@ -1,0 +1,45 @@
+# OS / IDE
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+*.iml
+.vscode/
+*.swp
+*~
+
+# Environment variables / Logs / Temporary files
+.env
+.env.*
+!.env.example
+*.log
+npm-debug.log*
+bun-debug.log*
+*.tmp
+*.bak
+
+# Node.js / Next.js (apps/web) / Bun (services/distribution-service)
+node_modules/
+.next/
+out/
+dist/
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# Java / Gradle (services/ingestion-api)
+build/
+.gradle/
+*.class
+*.jar
+*.war
+*.ear
+!**/gradle/wrapper/gradle-wrapper.jar
+
+# Rust / Cargo (services/conversion-worker)
+target/
+**/*.rs.bk
+*.pdb
+
+# Local infrastructure temporary data
+infra/local/data/

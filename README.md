@@ -110,7 +110,32 @@ graph TD
 5. **変換結果反映 (Ingestion API)**: Cloud Pub/Sub から結果イベントを受信し、対象の `Type` / 変換ジョブのステータスを `ready` または `failed` に更新します。
 6. **任意実行**: Web UI から特定の `object_id` と対象 `type_name` に対して再度ジョブを投入することで、いつでも再変換・型追加が可能です。
 
+## リポジトリ構成
+
+モノレポ構成を採用し、各サービスは独立してビルド・Docker 化できる構造としています。
+
+```text
+.
+├── apps/
+│   └── web/                      # Web UI (Next.js / TypeScript / npm / App Router / output: 'standalone')
+├── services/
+│   ├── ingestion-api/            # Ingestion API (Spring Boot 4.x / Java 25 / Gradle Kotlin DSL + Wrapper)
+│   ├── conversion-worker/        # Conversion Worker (Rust / Cargo)
+│   ├── distribution-service/     # Distribution Service (Bun / TypeScript / Read 専用)
+│   └── virus-scan-worker/        # Virus Scan Worker（Phase 2 で追加予定）
+├── infra/                        # ローカル開発環境・将来の GKE マニフェスト（詳細は infra/README.md）
+└── docs/                         # アーキテクチャ図・画像アセット・設計資料
+```
+
+|ディレクトリ|技術選定|備考|
+|---|---|---|
+|`apps/web/`|Next.js / TypeScript / npm|App Router / `output: 'standalone'` 構成|
+|`services/ingestion-api/`|Spring Boot 4.x / Java 25|Gradle（Kotlin DSL + Wrapper）|
+|`services/conversion-worker/`|Rust / Cargo|非同期変換ワーカー（DB 直接書き込みなし）|
+|`services/distribution-service/`|Bun / TypeScript|Read 専用配信サービス|
+|`infra/`|Docker Compose / GKE マニフェスト|配置方針は [infra/README.md](./infra/README.md) を参照|
+
 ## 開発方針
 
-- **リポジトリ構成**: モノレポを採用します（具体的なディレクトリ構成は Phase 1 で決定予定）。
+- **リポジトリ構成**: 上記のモノレポ構成を採用します（Phase 1 で確定）。
 - **開発フェーズと Issue 運用**: 学習・技術選定の楽しさを重視しつつ段階的に開発を進めるため、フェーズ分け（`phase:1-mvp` / `phase:2-media` / `phase:3-scale`）および設計規約を [AGENTS.md](./AGENTS.md) に定義しています。

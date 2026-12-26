@@ -29,8 +29,22 @@ COSM (`content-object-space-management`) における開発方針・アーキテ
 
 ## リポジトリ構成
 
-- **モノレポ**を採用する。
-- 具体的なディレクトリ構成（`apps/`, `services/`, `infra/` など）は未定であり、Phase 1 の初期タスクで決定する。
+- **モノレポ**を採用し、以下のディレクトリ構成とする。各サービスは独立してビルド・Docker 化できる構成を維持する。
+
+```text
+.
+├── apps/
+│   └── web/                      # Web UI (Next.js / TypeScript / npm / App Router / standalone 出力)
+├── services/
+│   ├── ingestion-api/            # Ingestion API (Spring Boot 4.x / Java 25 / Gradle Wrapper)
+│   ├── conversion-worker/        # Conversion Worker (Rust / Cargo)
+│   ├── distribution-service/     # Distribution Service (Bun / TypeScript / Read 専用)
+│   └── virus-scan-worker/        # Virus Scan Worker（Phase 2 で追加予定）
+├── infra/                        # ローカル開発環境（Docker Compose 等）および将来の GKE マニフェスト
+└── docs/                         # アーキテクチャ図・画像アセット・設計資料
+```
+
+- `infra/` の配置方針は [infra/README.md](./infra/README.md) を参照。
 
 ## 開発フェーズ分けと GitHub ラベル運用
 
