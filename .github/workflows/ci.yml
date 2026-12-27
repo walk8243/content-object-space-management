@@ -1,0 +1,261 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect Changed Services
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      web: ${{ github.event_name != 'pull_request' || steps.filter.outputs.web == 'true' }}
+      ingestion_api: ${{ github.event_name != 'pull_request' || steps.filter.outputs.ingestion_api == 'true' }}
+      conversion_worker: ${{ github.event_name != 'pull_request' || steps.filter.outputs.conversion_worker == 'true' }}
+      distribution_service: ${{ github.event_name != 'pull_request' || steps.filter.outputs.distribution_service == 'true' }}
+    steps:
+      - name: Detect changed paths
+        if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            web:
+              - 'apps/web/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/docker-verify/**'
+            ingestion_api:
+              - 'services/ingestion-api/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/docker-verify/**'
+            conversion_worker:
+              - 'services/conversion-worker/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/docker-verify/**'
+            distribution_service:
+              - 'services/distribution-service/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/docker-verify/**'
+
+  web:
+    name: Web UI (Next.js)
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Generate Next.js types and typecheck
+        run: npx next typegen && npx tsc --noEmit
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build application
+        run: npm run build
+
+      - name: Build and verify Docker image
+        uses: ./.github/actions/docker-verify
+        with:
+          service: web
+          context: apps/web
+          port: "3000"
+          health-path: /api/health
+          expected-body: '"service":"web"'
+
+  ingestion-api:
+    name: Ingestion API (Spring Boot / Java 25)
+    needs: changes
+    if: needs.changes.outputs.ingestion_api == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: services/ingestion-api
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: gradle
+          cache-dependency-path: |
+            services/ingestion-api/build.gradle.kts
+            services/ingestion-api/settings.gradle.kts
+            services/ingestion-api/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Run Gradle tests
+        run: ./gradlew --no-daemon test
+
+      - name: Build and verify Docker image
+        uses: ./.github/actions/docker-verify
+        with:
+          service: ingestion-api
+          context: services/ingestion-api
+          port: "8080"
+          health-path: /actuator/health
+          expected-body: '"status":"UP"'
+
+  conversion-worker:
+    name: Conversion Worker (Rust)
+    needs: changes
+    if: needs.changes.outputs.conversion_worker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: services/conversion-worker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust 1.93 toolchain
+        uses: dtolnay/rust-toolchain@1.93
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/conversion-worker
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build and verify Docker image
+        uses: ./.github/actions/docker-verify
+        with:
+          service: conversion-worker
+          context: services/conversion-worker
+          port: "8081"
+          health-path: /health
+          expected-body: '"service":"conversion-worker"'
+
+  distribution-service:
+    name: Distribution Service (Bun / TypeScript)
+    needs: changes
+    if: needs.changes.outputs.distribution_service == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: services/distribution-service
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Bun 1.3.3
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.3"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Run tests
+        run: bun test
+
+      - name: Build and verify Docker image
+        uses: ./.github/actions/docker-verify
+        with:
+          service: distribution-service
+          context: services/distribution-service
+          port: "8082"
+          health-path: /health
+          expected-body: '"service":"distribution-service"'
+
+  ci-status:
+    name: CI Status
+    needs:
+      - changes
+      - web
+      - ingestion-api
+      - conversion-worker
+      - distribution-service
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate CI job results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+          INGESTION_API_RESULT: ${{ needs.ingestion-api.result }}
+          CONVERSION_WORKER_RESULT: ${{ needs.conversion-worker.result }}
+          DISTRIBUTION_SERVICE_RESULT: ${{ needs.distribution-service.result }}
+        run: |
+          set -euo pipefail
+
+          echo "changes: ${CHANGES_RESULT}"
+          echo "web: ${WEB_RESULT}"
+          echo "ingestion-api: ${INGESTION_API_RESULT}"
+          echo "conversion-worker: ${CONVERSION_WORKER_RESULT}"
+          echo "distribution-service: ${DISTRIBUTION_SERVICE_RESULT}"
+
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            echo "::error::Path filter job 'changes' did not succeed (result=${CHANGES_RESULT})."
+            exit 1
+          fi
+
+          for pair in \
+            "web:${WEB_RESULT}" \
+            "ingestion-api:${INGESTION_API_RESULT}" \
+            "conversion-worker:${CONVERSION_WORKER_RESULT}" \
+            "distribution-service:${DISTRIBUTION_SERVICE_RESULT}"; do
+            job="${pair%%:*}"
+            result="${pair#*:}"
+            if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+              echo "::error::Job '${job}' failed or was cancelled (result=${result})."
+              exit 1
+            fi
+          done
+
+          echo "All applicable CI jobs succeeded."

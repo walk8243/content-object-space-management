@@ -139,3 +139,4 @@ graph TD
 
 - **リポジトリ構成**: 上記のモノレポ構成を採用します（Phase 1 で確定）。
 - **開発フェーズと Issue 運用**: 学習・技術選定の楽しさを重視しつつ段階的に開発を進めるため、フェーズ分け（`phase:1-mvp` / `phase:2-media` / `phase:3-scale`）および設計規約を [AGENTS.md](./AGENTS.md) に定義しています。
+- **CI（GitHub Actions）**: [.github/workflows/ci.yml](./.github/workflows/ci.yml) で 4 サービス（`apps/web`, `services/ingestion-api`, `services/conversion-worker`, `services/distribution-service`）の Lint・型チェック・単体テスト・Docker ビルドおよびコンテナヘルスチェック疎通を自動検証しています。`main` 向け PR ではパスフィルタにより変更サービスのみを実行し、CI 定義変更時・`main` push・手動実行（`workflow_dispatch`）時は全 4 サービスを実行します。
