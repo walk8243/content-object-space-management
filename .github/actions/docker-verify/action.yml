@@ -49,9 +49,24 @@ runs:
       run: |
         set -euo pipefail
 
+        if [[ ! "$SERVICE_PORT" =~ ^[1-9][0-9]*$ ]] || (( SERVICE_PORT > 65535 )); then
+          echo "::error::Invalid port '${SERVICE_PORT}'. Expected an integer between 1 and 65535."
+          exit 1
+        fi
+        if [[ ! "$TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::Invalid timeout-seconds '${TIMEOUT_SECONDS}'. Expected a positive integer."
+          exit 1
+        fi
+        if [[ "$HEALTH_PATH" != /* ]]; then
+          echo "::error::Invalid health-path '${HEALTH_PATH}'. Expected a path starting with '/'."
+          exit 1
+        fi
+
         CONTAINER_NAME="cosm-${SERVICE_NAME}-ci-$$"
+        CURL_ERR_FILE=$(mktemp)
         cleanup() {
           docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+          rm -f "$CURL_ERR_FILE"
         }
         trap cleanup EXIT
 
@@ -61,8 +76,13 @@ runs:
         URL="http://127.0.0.1:${SERVICE_PORT}${HEALTH_PATH}"
         BODY=""
         HTTP_CODE=""
+        LAST_ERROR=""
+        ATTEMPT=0
+        START_SECONDS=$SECONDS
+        DEADLINE=$((START_SECONDS + TIMEOUT_SECONDS))
 
-        for ((i = 1; i <= TIMEOUT_SECONDS; i++)); do
+        while (( SECONDS < DEADLINE )); do
+          ATTEMPT=$((ATTEMPT + 1))
           RUNNING=$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo "false")
           if [[ "$RUNNING" != "true" ]]; then
             echo "::error::Container ${CONTAINER_NAME} exited unexpectedly before becoming healthy."
@@ -70,18 +90,26 @@ runs:
             exit 1
           fi
 
-          if RESPONSE=$(curl --silent --show-error --max-time 3 --write-out '\n%{http_code}' "$URL" 2>/dev/null); then
+          if RESPONSE=$(curl --silent --show-error --connect-timeout 2 --max-time 3 --write-out '\n%{http_code}' "$URL" 2>"$CURL_ERR_FILE"); then
+            LAST_ERROR=""
             HTTP_CODE=$(printf '%s\n' "$RESPONSE" | tail -n 1)
             BODY=$(printf '%s\n' "$RESPONSE" | sed '$d')
             if [[ "$HTTP_CODE" == "200" && "$BODY" == *"$EXPECTED_BODY"* ]]; then
-              echo "Health check passed on attempt ${i}: HTTP ${HTTP_CODE} ${BODY}"
+              ELAPSED=$((SECONDS - START_SECONDS))
+              echo "Health check passed on attempt ${ATTEMPT} (${ELAPSED}s): HTTP ${HTTP_CODE} ${BODY}"
               exit 0
             fi
+          else
+            HTTP_CODE=""
+            BODY=""
+            LAST_ERROR=$(tr '\n' ' ' < "$CURL_ERR_FILE" | sed 's/[[:space:]]*$//')
           fi
 
-          sleep 1
+          if (( SECONDS < DEADLINE )); then
+            sleep 1
+          fi
         done
 
-        echo "::error::Health check failed for ${SERVICE_NAME} after ${TIMEOUT_SECONDS}s (url=${URL}, last_status=${HTTP_CODE:-none}, last_body=${BODY:-empty})."
+        echo "::error::Health check failed for ${SERVICE_NAME} after ${TIMEOUT_SECONDS}s (attempts=${ATTEMPT}, url=${URL}, last_status=${HTTP_CODE:-none}, last_body=${BODY:-empty}, last_error=${LAST_ERROR:-none})."
         docker logs "$CONTAINER_NAME" || true
         exit 1
