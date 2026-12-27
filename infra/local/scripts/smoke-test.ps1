@@ -57,12 +57,12 @@ function Invoke-Docker {
         $ErrorActionPreference = $prevEap
     }
     if (-not $AllowFailure -and $code -ne 0) {
-        $text = ($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+        $text = ($output | Where-Object { $null -ne $_ } | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
         throw "docker $($Arguments -join ' ') failed with exit code $code.`n$text"
     }
     return [pscustomobject]@{
         ExitCode = $code
-        Output   = (($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine)
+        Output   = (($output | Where-Object { $null -ne $_ } | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine)
     }
 }
 
@@ -140,6 +140,9 @@ try {
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         throw "Required command 'docker' is not available on PATH."
     }
+    if ($ProjectName -eq 'cosm-local') {
+        throw "SMOKE_COMPOSE_PROJECT_NAME must not be 'cosm-local' to protect the local dev stack."
+    }
 
     foreach ($key in $SmokeEnv.Keys) {
         $SavedEnv[$key] = [System.Environment]::GetEnvironmentVariable($key, 'Process')
@@ -172,7 +175,7 @@ try {
     }
 
     Write-Log '4/7 Checking PostgreSQL connectivity (SELECT 1)...'
-    $pgRes = Invoke-Compose -Arguments @('exec', '-T', 'postgres', 'psql', '-U', $SmokeEnv['POSTGRES_USER'], '-d', $SmokeEnv['POSTGRES_DB'], '-tAc', 'SELECT 1;') -MergeStderr
+    $pgRes = Invoke-Compose -Arguments @('exec', '-T', 'postgres', 'psql', '-U', $SmokeEnv['POSTGRES_USER'], '-d', $SmokeEnv['POSTGRES_DB'], '-tAc', 'SELECT 1;')
     $pgOut = $pgRes.Output.Trim()
     if ($pgOut -ne '1') {
         throw "PostgreSQL SELECT 1 check failed: got '$pgOut'."
@@ -186,7 +189,7 @@ try {
     }
 
     Write-Log '6/7 Checking host-published port reachability...'
-    $pgPortRes = Invoke-Compose -Arguments @('port', 'postgres', '5432') -MergeStderr
+    $pgPortRes = Invoke-Compose -Arguments @('port', 'postgres', '5432')
     $pgPortOut = $pgPortRes.Output.Trim()
     if (-not $pgPortOut) {
         throw 'PostgreSQL port 5432 is not published.'

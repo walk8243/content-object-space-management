@@ -100,7 +100,7 @@ verify_pubsub_resources() {
 
   for topic in "${PUBSUB_TOPIC_CONVERSION_JOBS}" "${PUBSUB_TOPIC_CONVERSION_RESULTS}"; do
     full_name="projects/${GCP_PROJECT_ID}/topics/${topic}"
-    if ! grep -Fq "${full_name}" "${RESP_FILE}"; then
+    if ! grep -Fq "\"${full_name}\"" "${RESP_FILE}"; then
       dump_response
       fail "Expected Pub/Sub topic '${full_name}' not found."
     fi
@@ -113,7 +113,7 @@ verify_pubsub_resources() {
 
   for sub in "${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}" "${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS}"; do
     full_name="projects/${GCP_PROJECT_ID}/subscriptions/${sub}"
-    if ! grep -Fq "${full_name}" "${RESP_FILE}"; then
+    if ! grep -Fq "\"${full_name}\"" "${RESP_FILE}"; then
       dump_response
       fail "Expected Pub/Sub subscription '${full_name}' not found."
     fi

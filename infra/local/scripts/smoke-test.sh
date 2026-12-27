@@ -49,9 +49,8 @@ cleanup() {
       dc logs --no-color >&2
     fi
     log "Cleaning up isolated stack '${PROJECT_NAME}' (down -v --remove-orphans)..."
-    dc down -v --remove-orphans >/dev/null 2>&1
-    if [ $? -ne 0 ]; then
-      printf '[smoke-test] WARNING: Failed to clean up stack %s.\n' "${PROJECT_NAME}" >&2
+    if ! down_out="$(dc down -v --remove-orphans 2>&1)"; then
+      printf '[smoke-test] WARNING: Failed to clean up stack %s.\n%s\n' "${PROJECT_NAME}" "${down_out}" >&2
       if [ "${exit_code}" -eq 0 ]; then
         exit_code=1
       fi
@@ -128,6 +127,10 @@ main() {
   require_command docker
   require_command curl
 
+  if [ "${PROJECT_NAME}" = "cosm-local" ]; then
+    fail "SMOKE_COMPOSE_PROJECT_NAME must not be 'cosm-local' to protect the local dev stack."
+  fi
+
   log "Project: ${PROJECT_NAME} (ports: postgres=${POSTGRES_PORT}, gcs=${GCS_PORT}, pubsub=${PUBSUB_PORT})"
 
   log "1/7 Checking Docker Compose configuration..."
@@ -142,7 +145,10 @@ main() {
   wait_for_init_exit
 
   log "3/7 Checking emulator-init idempotency..."
-  init_out="$(dc run --rm -T emulator-init 2>&1)"
+  if ! init_out="$(dc run --rm -T emulator-init 2>&1)"; then
+    printf '%s\n' "${init_out}" >&2
+    fail "emulator-init idempotency re-run failed."
+  fi
   printf '%s\n' "${init_out}"
   printf '%s\n' "${init_out}" | grep -Fq "All emulator resources are initialized." || fail "emulator-init did not report completion."
   printf '%s\n' "${init_out}" | grep -Fq "HTTP 409" || fail "emulator-init idempotency check did not observe HTTP 409."
