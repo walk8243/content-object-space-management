@@ -37,7 +37,7 @@ services:
       - cosm_gcs_data:/storage
 
   pubsub-emulator:
-    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.2-emulators
     restart: unless-stopped
     command:
       - gcloud
@@ -76,7 +76,7 @@ services:
       PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS: ${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS:-cosm-conversion-results-ingestion}
       WAIT_TIMEOUT_SECONDS: ${INIT_WAIT_TIMEOUT_SECONDS:-60}
     volumes:
-      - ./scripts/init-emulators.sh:/scripts/init-emulators.sh:ro
+      - ./scripts:/scripts:ro
     entrypoint: ["sh", "/scripts/init-emulators.sh"]
 
 volumes:

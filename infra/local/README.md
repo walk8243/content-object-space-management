@@ -13,7 +13,7 @@ Docker Compose v2 を用いて、COSM のローカル開発に必要な GCP マ�
 | :--- | :--- | :--- | :--- | :--- |
 | `postgres` | Cloud SQL (PostgreSQL) | `postgres:17-alpine` | `5432` | `cosm_postgres_data` |
 | `gcs-emulator` | Cloud Storage (GCS) | `fsouza/fake-gcs-server:1.52.2` | `4443` | `cosm_gcs_data` |
-| `pubsub-emulator` | Cloud Pub/Sub | `gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators` | `8085` | なし（メモリ保持） |
+| `pubsub-emulator` | Cloud Pub/Sub | `gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.2-emulators` | `8085` | なし（メモリ保持） |
 | `emulator-init` | 初期リソース作成（単発） | `curlimages/curl:8.12.1` | — | — |
 
 > [!TIP]
@@ -84,6 +84,57 @@ docker compose -f infra/local/compose.yaml down
 ```bash
 docker compose -f infra/local/compose.yaml down -v
 ```
+
+## 自動スモークテスト
+
+既存のローカル開発環境（`cosm-local`）のコンテナ・ボリュームを破壊せずに、`infra/local/` の起動・初期化べき等性・各サービス疎通を一括検証するスモークテストスクリプトを提供しています（Docker / Docker Compose v2 のみ前提、追加ランタイム不要）。
+
+### 実行コマンド
+
+リポジトリルートから実行します。
+
+Linux / macOS / CI / Git Bash:
+
+```bash
+sh infra/local/scripts/smoke-test.sh
+```
+
+Windows PowerShell 7+:
+
+```powershell
+pwsh -File infra/local/scripts/smoke-test.ps1
+```
+
+Windows PowerShell 5.1:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File infra/local/scripts/smoke-test.ps1
+```
+
+### 隔離動作と自動クリーンアップ
+
+- 専用の Compose プロジェクト名（デフォルト: `cosm-local-smoke-<pid>`）と非衝突のデフォルトポート（`15432` / `14443` / `18085`）で起動し、ローカルの `infra/local/.env` カスタマイズや既存 `cosm-local` 環境に影響を与えません。
+- 成功・失敗にかかわらず終了時に `docker compose down -v --remove-orphans` を実行してテスト用コンテナ・ボリュームを削除します。失敗時は削除前に `ps -a` とコンテナログを標準エラー出力へダンプします。
+
+### 上書き可能な環境変数
+
+| 環境変数 | デフォルト値 | 用途 |
+| :--- | :--- | :--- |
+| `SMOKE_COMPOSE_PROJECT_NAME` | `cosm-local-smoke-<pid>` | 隔離テスト用 Compose プロジェクト名 |
+| `SMOKE_POSTGRES_PORT` | `15432` | テスト用 PostgreSQL ホスト公開ポート |
+| `SMOKE_GCS_PORT` | `14443` | テスト用 Cloud Storage エミュレータ公開ポート |
+| `SMOKE_PUBSUB_PORT` | `18085` | テスト用 Cloud Pub/Sub エミュレータ公開ポート |
+| `SMOKE_WAIT_TIMEOUT_SECONDS` | `90` | 起動・ヘルスチェック待機タイムアウト（秒） |
+
+### 主な検証項目
+
+1. `docker compose config -q` による Compose 定義構文チェック
+2. コンテナ起動・`postgres` / `pubsub-emulator` の `healthy` 到達・`emulator-init` の正常終了（exit `0`）
+3. `emulator-init` 再実行による初期化べき等性（HTTP `409` 許容・exit `0`）
+4. PostgreSQL クエリ疎通（`SELECT 1` の結果が `1`）
+5. Cloud Storage エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 2 バケット存在確認、アップロード（POST）→ ダウンロード内容一致（GET）→ 削除（DELETE）→ 削除後 HTTP `404` 確認
+6. Cloud Pub/Sub エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 2 Topic / 2 Subscription 存在確認、両系統（`cosm-conversion-jobs` / `cosm-conversion-results`）の Publish → Pull 内容一致 → Acknowledge → 再 Pull 空キュー確認
+7. ホスト公開ポート到達性（PostgreSQL ポートバインド、Cloud Storage / Cloud Pub/Sub HTTP エンドポイント疎通）
 
 ## 疎通確認手順
 
