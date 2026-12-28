@@ -29,6 +29,7 @@ jobs:
       ingestion_api: ${{ github.event_name != 'pull_request' || steps.filter.outputs.ingestion_api == 'true' }}
       conversion_worker: ${{ github.event_name != 'pull_request' || steps.filter.outputs.conversion_worker == 'true' }}
       distribution_service: ${{ github.event_name != 'pull_request' || steps.filter.outputs.distribution_service == 'true' }}
+      infra_local: ${{ github.event_name != 'pull_request' || steps.filter.outputs.infra_local == 'true' }}
     steps:
       - name: Detect changed paths
         if: github.event_name == 'pull_request'
@@ -52,6 +53,9 @@ jobs:
               - 'services/distribution-service/**'
               - '.github/workflows/ci.yml'
               - '.github/actions/docker-verify/**'
+            infra_local:
+              - 'infra/local/**'
+              - '.github/workflows/ci.yml'
 
   web:
     name: Web UI (Next.js)
@@ -212,6 +216,25 @@ jobs:
           health-path: /health
           expected-body: '"service":"distribution-service"'
 
+  infra-local:
+    name: Local Infra (Docker Compose)
+    needs: changes
+    if: needs.changes.outputs.infra_local == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run ShellCheck
+        run: shellcheck infra/local/scripts/*.sh
+
+      - name: Validate Docker Compose config
+        run: docker compose -f infra/local/compose.yaml config -q
+
+      - name: Run local infra smoke test
+        run: sh infra/local/scripts/smoke-test.sh
+
   ci-status:
     name: CI Status
     needs:
@@ -220,6 +243,7 @@ jobs:
       - ingestion-api
       - conversion-worker
       - distribution-service
+      - infra-local
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -231,6 +255,7 @@ jobs:
           INGESTION_API_RESULT: ${{ needs.ingestion-api.result }}
           CONVERSION_WORKER_RESULT: ${{ needs.conversion-worker.result }}
           DISTRIBUTION_SERVICE_RESULT: ${{ needs.distribution-service.result }}
+          INFRA_LOCAL_RESULT: ${{ needs.infra-local.result }}
         run: |
           set -euo pipefail
 
@@ -239,6 +264,7 @@ jobs:
           echo "ingestion-api: ${INGESTION_API_RESULT}"
           echo "conversion-worker: ${CONVERSION_WORKER_RESULT}"
           echo "distribution-service: ${DISTRIBUTION_SERVICE_RESULT}"
+          echo "infra-local: ${INFRA_LOCAL_RESULT}"
 
           if [[ "$CHANGES_RESULT" != "success" ]]; then
             echo "::error::Path filter job 'changes' did not succeed (result=${CHANGES_RESULT})."
@@ -249,7 +275,8 @@ jobs:
             "web:${WEB_RESULT}" \
             "ingestion-api:${INGESTION_API_RESULT}" \
             "conversion-worker:${CONVERSION_WORKER_RESULT}" \
-            "distribution-service:${DISTRIBUTION_SERVICE_RESULT}"; do
+            "distribution-service:${DISTRIBUTION_SERVICE_RESULT}" \
+            "infra-local:${INFRA_LOCAL_RESULT}"; do
             job="${pair%%:*}"
             result="${pair#*:}"
             if [[ "$result" != "success" && "$result" != "skipped" ]]; then

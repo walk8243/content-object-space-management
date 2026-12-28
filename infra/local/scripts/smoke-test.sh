@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && (pwd -W 2>/dev/null || pwd))"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && (pwd -W 2>/dev/null || pwd))"
 COMPOSE_FILE="${SCRIPT_DIR}/../compose.yaml"
 
 PROJECT_NAME="${SMOKE_COMPOSE_PROJECT_NAME:-cosm-local-smoke-$$}"
