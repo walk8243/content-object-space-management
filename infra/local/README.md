@@ -89,6 +89,8 @@ docker compose -f infra/local/compose.yaml down -v
 
 既存のローカル開発環境（`cosm-local`）のコンテナ・ボリュームを破壊せずに、`infra/local/` の起動・初期化べき等性・各サービス疎通を一括検証するスモークテストスクリプトを提供しています（Docker / Docker Compose v2 のみ前提、追加ランタイム不要）。
 
+GitHub Actions CI（[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) の `infra-local` ジョブ）でも、`infra/local/**` または `ci.yml` の変更を含む PR・`main` への push・手動実行（`workflow_dispatch`）時に、`ShellCheck`・`docker compose config -q` とあわせて `sh infra/local/scripts/smoke-test.sh` が自動実行されます。
+
 ### 実行コマンド
 
 リポジトリルートから実行します。
