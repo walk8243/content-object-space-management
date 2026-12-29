@@ -220,7 +220,7 @@ main() {
   log "2/9 Starting isolated full E2E Compose stack..."
   STACK_STARTED=1
   if [ "${E2E_NO_BUILD}" = "1" ]; then
-    dc up -d
+    dc up -d --no-build
   else
     dc up -d --build
   fi

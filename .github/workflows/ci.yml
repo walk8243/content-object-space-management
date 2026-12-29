@@ -30,6 +30,7 @@ jobs:
       conversion_worker: ${{ github.event_name != 'pull_request' || steps.filter.outputs.conversion_worker == 'true' }}
       distribution_service: ${{ github.event_name != 'pull_request' || steps.filter.outputs.distribution_service == 'true' }}
       infra_local: ${{ github.event_name != 'pull_request' || steps.filter.outputs.infra_local == 'true' }}
+      e2e_smoke: ${{ github.event_name != 'pull_request' || steps.filter.outputs.e2e_smoke == 'true' }}
     steps:
       - name: Detect changed paths
         if: github.event_name == 'pull_request'
@@ -56,6 +57,14 @@ jobs:
             infra_local:
               - 'infra/local/**'
               - '.github/workflows/ci.yml'
+            e2e_smoke:
+              - 'apps/web/**'
+              - 'services/ingestion-api/**'
+              - 'services/conversion-worker/**'
+              - 'services/distribution-service/**'
+              - 'infra/local/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/**'
 
   web:
     name: Web UI (Next.js)
@@ -256,6 +265,71 @@ jobs:
       - name: Run local infra smoke test
         run: sh infra/local/scripts/smoke-test.sh
 
+  e2e-smoke:
+    name: Local E2E Smoke Test (4 Services + Infra)
+    needs:
+      - changes
+      - web
+      - ingestion-api
+      - conversion-worker
+      - distribution-service
+      - infra-local
+    if: >-
+      always() &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.e2e_smoke == 'true' &&
+      (needs.web.result == 'success' || needs.web.result == 'skipped') &&
+      (needs.ingestion-api.result == 'success' || needs.ingestion-api.result == 'skipped') &&
+      (needs.conversion-worker.result == 'success' || needs.conversion-worker.result == 'skipped') &&
+      (needs.distribution-service.result == 'success' || needs.distribution-service.result == 'skipped') &&
+      (needs.infra-local.result == 'success' || needs.infra-local.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      E2E_COMPOSE_PROJECT_NAME: cosm-local-e2e-ci
+      E2E_NO_BUILD: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Load Web UI image from Buildx cache
+        uses: docker/build-push-action@v7
+        with:
+          context: apps/web
+          load: true
+          tags: cosm-local-e2e-ci-web:latest
+          cache-from: type=gha,scope=web
+
+      - name: Load Ingestion API image from Buildx cache
+        uses: docker/build-push-action@v7
+        with:
+          context: services/ingestion-api
+          load: true
+          tags: cosm-local-e2e-ci-ingestion-api:latest
+          cache-from: type=gha,scope=ingestion-api
+
+      - name: Load Conversion Worker image from Buildx cache
+        uses: docker/build-push-action@v7
+        with:
+          context: services/conversion-worker
+          load: true
+          tags: cosm-local-e2e-ci-conversion-worker:latest
+          cache-from: type=gha,scope=conversion-worker
+
+      - name: Load Distribution Service image from Buildx cache
+        uses: docker/build-push-action@v7
+        with:
+          context: services/distribution-service
+          load: true
+          tags: cosm-local-e2e-ci-distribution-service:latest
+          cache-from: type=gha,scope=distribution-service
+
+      - name: Run 4-service E2E smoke test
+        run: sh infra/local/scripts/e2e-smoke-test.sh
+
   ci-status:
     name: CI Status
     needs:
@@ -265,6 +339,7 @@ jobs:
       - conversion-worker
       - distribution-service
       - infra-local
+      - e2e-smoke
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -277,6 +352,8 @@ jobs:
           CONVERSION_WORKER_RESULT: ${{ needs.conversion-worker.result }}
           DISTRIBUTION_SERVICE_RESULT: ${{ needs.distribution-service.result }}
           INFRA_LOCAL_RESULT: ${{ needs.infra-local.result }}
+          E2E_SMOKE_RESULT: ${{ needs.e2e-smoke.result }}
+          E2E_SMOKE_EXPECTED: ${{ needs.changes.outputs.e2e_smoke }}
         run: |
           set -euo pipefail
 
@@ -286,6 +363,7 @@ jobs:
           echo "conversion-worker: ${CONVERSION_WORKER_RESULT}"
           echo "distribution-service: ${DISTRIBUTION_SERVICE_RESULT}"
           echo "infra-local: ${INFRA_LOCAL_RESULT}"
+          echo "e2e-smoke: ${E2E_SMOKE_RESULT} (expected=${E2E_SMOKE_EXPECTED})"
 
           if [[ "$CHANGES_RESULT" != "success" ]]; then
             echo "::error::Path filter job 'changes' did not succeed (result=${CHANGES_RESULT})."
@@ -297,7 +375,8 @@ jobs:
             "ingestion-api:${INGESTION_API_RESULT}" \
             "conversion-worker:${CONVERSION_WORKER_RESULT}" \
             "distribution-service:${DISTRIBUTION_SERVICE_RESULT}" \
-            "infra-local:${INFRA_LOCAL_RESULT}"; do
+            "infra-local:${INFRA_LOCAL_RESULT}" \
+            "e2e-smoke:${E2E_SMOKE_RESULT}"; do
             job="${pair%%:*}"
             result="${pair#*:}"
             if [[ "$result" != "success" && "$result" != "skipped" ]]; then
@@ -305,5 +384,10 @@ jobs:
               exit 1
             fi
           done
+
+          if [[ "$E2E_SMOKE_EXPECTED" == "true" && "$E2E_SMOKE_RESULT" != "success" ]]; then
+            echo "::error::Job 'e2e-smoke' was expected to run and succeed, but result was '${E2E_SMOKE_RESULT}'."
+            exit 1
+          fi
 
           echo "All applicable CI jobs succeeded."
