@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use conversion_worker::{Config, run, shutdown_signal};
+use conversion_worker::{Config, run_service, shutdown_signal};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -25,6 +25,13 @@ async fn main() -> ExitCode {
         service = "conversion-worker",
         version = env!("CARGO_PKG_VERSION"),
         %addr,
+        gcp_project_id = %config.gcp_project_id,
+        verified_bucket = %config.verified_bucket,
+        storage_base_url = %config.storage_base_url,
+        pubsub_base_url = %config.pubsub_base_url,
+        jobs_subscription = %config.jobs_subscription,
+        results_topic = %config.results_topic,
+        worker_enabled = config.worker_enabled,
         "starting conversion-worker"
     );
 
@@ -36,8 +43,8 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = run(listener, shutdown_signal()).await {
-        tracing::error!(error = %err, "server exited with error");
+    if let Err(err) = run_service(listener, config, shutdown_signal()).await {
+        tracing::error!(error = %err, "conversion-worker exited with error");
         return ExitCode::FAILURE;
     }
 
