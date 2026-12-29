@@ -262,7 +262,7 @@ try {
     $pollTimeout = 60
     while ($elapsed -lt $pollTimeout) {
         $detailJson = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${IngestionApiPort}/api/v1/spaces/${DefaultSpaceId}/objects/${objectId}"
-        $detail = $detailJson | ConvertFrom-Json
+        $detail = ($detailJson -join "`n") | ConvertFrom-Json
         $thumb = $detail.types | Where-Object { $_.typeName -eq 'thumbnail_png' } | Select-Object -First 1
         $thumbStatus = if ($thumb) { [string]$thumb.status } else { '' }
         if ($thumbStatus -eq 'ready') { break }
@@ -278,7 +278,7 @@ try {
     Write-Log "Ingestion API reported thumbnail_png=ready (${elapsed}s)."
 
     $webListJson = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${WebPort}/api/spaces/${DefaultSpaceId}/objects"
-    $webList = $webListJson | ConvertFrom-Json
+    $webList = ($webListJson -join "`n") | ConvertFrom-Json
     $webItem = $webList | Where-Object { $_.id -eq $objectId } | Select-Object -First 1
     $webThumb = if ($webItem) { $webItem.types | Where-Object { $_.typeName -eq 'thumbnail_png' } | Select-Object -First 1 } else { $null }
     if (-not $webThumb -or $webThumb.status -ne 'ready') {
@@ -340,8 +340,13 @@ try {
                 [Console]::Error.WriteLine($logDump.Output)
             }
         }
-        Write-Log "Cleaning up isolated E2E stack '$ProjectName' (down -v --remove-orphans)..."
-        $downRes = Invoke-Compose -Arguments @('down', '-v', '--remove-orphans') -AllowFailure -MergeStderr
+        $downArgs = if ($NoBuild) {
+            @('down', '-v', '--remove-orphans')
+        } else {
+            @('down', '-v', '--remove-orphans', '--rmi', 'local')
+        }
+        Write-Log "Cleaning up isolated E2E stack '$ProjectName' ($($downArgs -join ' '))..."
+        $downRes = Invoke-Compose -Arguments $downArgs -AllowFailure -MergeStderr
         if ($downRes.ExitCode -ne 0) {
             [Console]::Error.WriteLine("[e2e-smoke] WARNING: Failed to clean up stack $ProjectName.`n$($downRes.Output)")
             if ($ExitCode -eq 0) {

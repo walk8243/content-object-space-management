@@ -61,8 +61,16 @@ cleanup() {
       dc ps -a >&2
       dc logs --no-color >&2
     fi
-    log "Cleaning up isolated E2E stack '${PROJECT_NAME}' (down -v --remove-orphans)..."
-    if ! down_out="$(dc down -v --remove-orphans 2>&1)"; then
+    if [ "${E2E_NO_BUILD}" = "1" ]; then
+      log "Cleaning up isolated E2E stack '${PROJECT_NAME}' (down -v --remove-orphans)..."
+      down_ok=1
+      down_out="$(dc down -v --remove-orphans 2>&1)" || down_ok=0
+    else
+      log "Cleaning up isolated E2E stack '${PROJECT_NAME}' (down -v --remove-orphans --rmi local)..."
+      down_ok=1
+      down_out="$(dc down -v --remove-orphans --rmi local 2>&1)" || down_ok=0
+    fi
+    if [ "${down_ok}" -ne 1 ]; then
       printf '[e2e-smoke] WARNING: Failed to clean up stack %s.\n%s\n' "${PROJECT_NAME}" "${down_out}" >&2
       if [ "${exit_code}" -eq 0 ]; then
         exit_code=1
@@ -301,6 +309,7 @@ main() {
   if [ "${web_list_status}" != "200" ]; then
     fail "Web UI GET objects list returned HTTP ${web_list_status}."
   fi
+  grep -Fq "${object_id}" "${web_list_body}" || fail "Web UI objects list did not include uploaded objectId=${object_id}."
   web_thumb_status="$(extract_thumbnail_status <"${web_list_body}")"
   if [ "${web_thumb_status}" != "ready" ]; then
     cat "${web_list_body}" >&2 || true

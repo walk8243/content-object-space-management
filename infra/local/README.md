@@ -171,7 +171,7 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/smoke-test.ps1
 
 ## 最小 E2E 自動スモークテスト（`--profile app`）
 
-インフラ基盤 + 4 サービスを隔離プロジェクト（デフォルト: `cosm-local-e2e-<pid>`、非衝突ポート `25432` / `24443` / `28085` / `28080` / `28081` / `28082` / `23000`）で一括起動し、「画像アップロード → 非同期 `thumbnail_png` 変換 → `ready` 反映 → Read 専用配信検証（`405` 含む）→ 元画像/サムネイル PNG 寸法検証（`640x480` / `320x240`）」までを自動検証します。終了時は成否にかかわらず `--profile app down -v --remove-orphans` でクリーンアップします。
+インフラ基盤 + 4 サービスを隔離プロジェクト（デフォルト: `cosm-local-e2e-<pid>`、非衝突ポート `25432` / `24443` / `28085` / `28080` / `28081` / `28082` / `23000`）で一括起動し、「画像アップロード → 非同期 `thumbnail_png` 変換 → `ready` 反映 → Read 専用配信検証（`405` 含む）→ 元画像/サムネイル PNG 寸法検証（`640x480` / `320x240`）」までを自動検証します。終了時は成否にかかわらず `--profile app down -v --remove-orphans --rmi local`（`E2E_NO_BUILD=1` 指定時は `--rmi local` 省略）でクリーンアップします。
 
 ### 実行コマンド
 
