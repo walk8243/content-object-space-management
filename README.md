@@ -156,6 +156,47 @@ Windows PowerShell 7+:
 pwsh -File infra/local/scripts/e2e-smoke-test.ps1
 ```
 
+### 開発環境の前提と環境チェック手順
+
+ローカル開発には、利用目的に応じて 2 つの経路があります。
+
+1. **Docker のみで一括起動・スモークテストを実行する場合**: Docker Engine / Docker Desktop（デーモン起動済み）および Docker Compose v2 以上のみ必須です（ホスト側への各言語ランタイム導入は不要）。
+2. **各サービスをホスト側で個別ビルド・テストする場合**: CI（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）および各 `Dockerfile` と揃えた以下のツールチェーンを使用します。
+
+| 対象 | 必須ツール・推奨バージョン | 備考 |
+| :--- | :--- | :--- |
+| 共通 / インフラ（`infra/local/`） | Docker / Docker Compose v2 | デーモン起動必須（`services/ingestion-api` の Testcontainers テストでも使用） |
+| Web UI（`apps/web/`） | Node.js `24+` / npm | `output: 'standalone'` / `"type": "module"` 構成 |
+| Ingestion API（`services/ingestion-api/`） | Java `25` JDK | `JAVA_HOME` に JDK 25 を設定（Gradle Toolchains 自動取得を無効化しているためローカル導入が必須） |
+| Conversion Worker（`services/conversion-worker/`） | Rust `1.93+` / Cargo | `rustfmt` / `clippy` コンポーネント含む |
+| Distribution Service（`services/distribution-service/`） | Bun `1.3.3+` | Read 専用配信サービス |
+
+Linux / macOS / Git Bash:
+
+```bash
+docker --version && docker compose version && docker info >/dev/null
+node -v && npm -v
+bun -v
+rustc --version && cargo --version
+java -version && echo "JAVA_HOME=${JAVA_HOME:-<unset>}"
+(cd services/ingestion-api && ./gradlew --no-daemon javaToolchains | grep -A 3 "25")
+git ls-files --eol services/ingestion-api/gradlew infra/local/scripts/*.sh
+```
+
+Windows PowerShell:
+
+```powershell
+docker --version; docker compose version; docker info | Out-Null
+node -v; npm -v
+bun -v
+rustc --version; cargo --version
+java -version; Write-Host "JAVA_HOME=$env:JAVA_HOME"
+Push-Location services/ingestion-api; .\gradlew.bat --no-daemon javaToolchains; Pop-Location
+git ls-files --eol services/ingestion-api/gradlew* infra/local/scripts/*
+```
+
+> 改行コード規約はルート [`.gitattributes`](./.gitattributes) で一元管理しており、Windows（`core.autocrlf=true`）を含む環境でも `*.sh`・`gradlew`・`*.ps1`・各ソースコードは `LF`、`*.bat` / `*.cmd` のみ `CRLF` に統一されます。
+
 ## 開発方針
 
 - **リポジトリ構成**: 上記のモノレポ構成を採用します（Phase 1 で確定）。
