@@ -36,6 +36,17 @@ public class ConversionResultService {
 		}
 
 		ObjectType existing = existingOpt.get();
+		if (result.objectId() != null && !result.objectId().equals(existing.objectId())) {
+			log.warn("Ignoring conversion result for jobId={} due to mismatched objectId (expected={}, actual={})",
+					result.jobId(), existing.objectId(), result.objectId());
+			return;
+		}
+		if (result.targetType() != null && !result.targetType().isBlank()
+				&& !result.targetType().equals(existing.typeName())) {
+			log.warn("Ignoring conversion result for jobId={} due to mismatched targetType (expected={}, actual={})",
+					result.jobId(), existing.typeName(), result.targetType());
+			return;
+		}
 		if (existing.status().isTerminal()) {
 			log.debug("Skipping already terminal jobId={} (currentStatus={})",
 					result.jobId(), existing.status().value());
@@ -60,10 +71,10 @@ public class ConversionResultService {
 				}
 				int updated = objectRepository.markTypeReady(
 						result.jobId(),
-						result.outputBucket(),
-						result.outputObjectKey(),
-						result.outputFilename(),
-						result.contentType(),
+						blankToNull(result.outputBucket()),
+						result.outputObjectKey().trim(),
+						blankToNull(result.outputFilename()),
+						blankToNull(result.contentType()),
 						result.sizeBytes(),
 						mergedMetadata
 				);
@@ -79,6 +90,10 @@ public class ConversionResultService {
 			default -> log.warn("Ignoring conversion result with unsupported status='{}' for jobId={}",
 					result.status(), result.jobId());
 		}
+	}
+
+	private static String blankToNull(String value) {
+		return (value == null || value.isBlank()) ? null : value.trim();
 	}
 
 }

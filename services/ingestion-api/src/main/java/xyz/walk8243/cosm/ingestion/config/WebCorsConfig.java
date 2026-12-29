@@ -16,7 +16,10 @@ public class WebCorsConfig implements WebMvcConfigurer {
 
 	@Override
 	public void addCorsMappings(CorsRegistry registry) {
-		String[] origins = Arrays.stream(properties.cors().allowedOrigins().split(","))
+		String rawOrigins = properties.cors() != null && properties.cors().allowedOrigins() != null
+				? properties.cors().allowedOrigins()
+				: "";
+		String[] origins = Arrays.stream(rawOrigins.split(","))
 				.map(String::trim)
 				.filter(s -> !s.isEmpty())
 				.toArray(String[]::new);
@@ -25,6 +28,7 @@ public class WebCorsConfig implements WebMvcConfigurer {
 				.allowedOrigins(origins)
 				.allowedMethods("GET", "POST", "HEAD", "OPTIONS")
 				.allowedHeaders("*")
+				.exposedHeaders("Location")
 				.maxAge(3600);
 	}
 

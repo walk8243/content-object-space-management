@@ -71,7 +71,13 @@ public class ObjectIngestionService {
 		String sourceObjectKey = buildStorageKey(spaceId, objectId, TYPE_ORIGINAL, originalJobId, sanitizedFilename);
 		String targetObjectKey = buildStorageKey(spaceId, objectId, TYPE_THUMBNAIL_PNG, thumbnailJobId, THUMBNAIL_FILENAME);
 
-		storageClient.uploadObject(verifiedBucket, sourceObjectKey, format.contentType(), content);
+		try {
+			storageClient.uploadObject(verifiedBucket, sourceObjectKey, format.contentType(), content);
+		}
+		catch (RuntimeException ex) {
+			log.error("Failed to upload original object {} to bucket {}", sourceObjectKey, verifiedBucket, ex);
+			throw new StorageUploadException("Failed to upload object to Cloud Storage", ex);
+		}
 
 		Map<String, Object> objectMetadata = new LinkedHashMap<>();
 		objectMetadata.put("originalSizeBytes", (long) content.length);
@@ -170,6 +176,10 @@ public class ObjectIngestionService {
 				.orElseThrow(() -> new ResourceNotFoundException("Space not found: " + spaceId));
 		return objectRepository.findBySpaceIdAndObjectId(spaceId, objectId)
 				.orElseThrow(() -> new ResourceNotFoundException("Object not found: " + objectId));
+	}
+
+	public long maxUploadSizeBytes() {
+		return properties.upload().maxSizeBytes();
 	}
 
 	static String buildStorageKey(

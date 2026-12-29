@@ -13,6 +13,7 @@ import xyz.walk8243.cosm.ingestion.service.BadRequestException;
 import xyz.walk8243.cosm.ingestion.service.ConversionJobPublishException;
 import xyz.walk8243.cosm.ingestion.service.PayloadTooLargeException;
 import xyz.walk8243.cosm.ingestion.service.ResourceNotFoundException;
+import xyz.walk8243.cosm.ingestion.service.StorageUploadException;
 import xyz.walk8243.cosm.ingestion.service.UnsupportedMediaFormatException;
 
 @RestControllerAdvice
@@ -52,6 +53,12 @@ public class ApiExceptionHandler {
 	public ResponseEntity<ApiErrorResponse> handleUnsupportedMedia(UnsupportedMediaFormatException ex) {
 		return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
 				.body(ApiErrorResponse.of("unsupported_media_type", ex.getMessage()));
+	}
+
+	@ExceptionHandler(StorageUploadException.class)
+	public ResponseEntity<ApiErrorResponse> handleStorageUploadFailure(StorageUploadException ex) {
+		return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+				.body(ApiErrorResponse.of("storage_upload_failed", ex.getMessage()));
 	}
 
 	@ExceptionHandler(ConversionJobPublishException.class)

@@ -76,8 +76,10 @@ runs:
         trap cleanup EXIT
 
         EXTRA_ARGS=()
-        if [[ -n "$DOCKER_ARGS" ]]; then
-          read -r -a EXTRA_ARGS <<< "$DOCKER_ARGS"
+        NORMALIZED_DOCKER_ARGS="${DOCKER_ARGS//$'\r'/ }"
+        NORMALIZED_DOCKER_ARGS="${NORMALIZED_DOCKER_ARGS//$'\n'/ }"
+        if [[ -n "${NORMALIZED_DOCKER_ARGS//[[:space:]]/}" ]]; then
+          read -r -a EXTRA_ARGS <<< "$NORMALIZED_DOCKER_ARGS"
         fi
 
         echo "Starting container ${CONTAINER_NAME} from ${IMAGE_TAG} (port ${SERVICE_PORT})..."

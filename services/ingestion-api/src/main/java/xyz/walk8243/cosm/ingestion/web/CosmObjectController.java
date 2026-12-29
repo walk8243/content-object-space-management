@@ -17,6 +17,7 @@ import xyz.walk8243.cosm.ingestion.domain.CosmObject;
 import xyz.walk8243.cosm.ingestion.domain.CosmObjectResponse;
 import xyz.walk8243.cosm.ingestion.service.BadRequestException;
 import xyz.walk8243.cosm.ingestion.service.ObjectIngestionService;
+import xyz.walk8243.cosm.ingestion.service.PayloadTooLargeException;
 
 @RestController
 @RequestMapping("/api/v1/spaces/{spaceId}/objects")
@@ -35,6 +36,11 @@ public class CosmObjectController {
 	) throws IOException {
 		if (file == null || file.isEmpty()) {
 			throw new BadRequestException("Multipart 'file' part must be provided and non-empty");
+		}
+		long maxSizeBytes = ingestionService.maxUploadSizeBytes();
+		if (file.getSize() > maxSizeBytes) {
+			throw new PayloadTooLargeException(
+					"Uploaded file exceeds maximum allowed size of " + maxSizeBytes + " bytes");
 		}
 		CosmObject created = ingestionService.uploadImage(spaceId, file.getOriginalFilename(), file.getBytes());
 		URI location = URI.create("/api/v1/spaces/" + spaceId + "/objects/" + created.id());

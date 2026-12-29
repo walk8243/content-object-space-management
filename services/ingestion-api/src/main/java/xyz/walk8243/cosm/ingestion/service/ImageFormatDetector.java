@@ -12,6 +12,8 @@ public final class ImageFormatDetector {
 	private static final byte[] WEBP_SIGNATURE = new byte[] { 'W', 'E', 'B', 'P' };
 	private static final Pattern UNSAFE_FILENAME_CHARS = Pattern.compile("[^a-zA-Z0-9._-]");
 	private static final Pattern MULTIPLE_UNDERSCORES = Pattern.compile("_+");
+	private static final Pattern MULTIPLE_DOTS = Pattern.compile("\\.+");
+	private static final Pattern VALID_EXTENSION = Pattern.compile("^[a-zA-Z0-9]{1,10}$");
 	private static final int MAX_FILENAME_LENGTH = 128;
 
 	private ImageFormatDetector() {
@@ -76,44 +78,61 @@ public final class ImageFormatDetector {
 		if (lastSlash >= 0) {
 			base = base.substring(lastSlash + 1);
 		}
-
-		String cleaned = UNSAFE_FILENAME_CHARS.matcher(base.trim()).replaceAll("_");
-		cleaned = MULTIPLE_UNDERSCORES.matcher(cleaned).replaceAll("_");
-		while (cleaned.startsWith(".") || cleaned.startsWith("_")) {
-			cleaned = cleaned.substring(1);
+		base = base.trim();
+		while (base.startsWith(".")) {
+			base = base.substring(1);
 		}
-		while (cleaned.endsWith("_")) {
-			cleaned = cleaned.substring(0, cleaned.length() - 1);
+		while (base.endsWith(".")) {
+			base = base.substring(0, base.length() - 1);
 		}
-		int lastDot = cleaned.lastIndexOf('.');
-		if (lastDot > 0) {
-			String stem = cleaned.substring(0, lastDot);
-			String ext = cleaned.substring(lastDot);
-			while (stem.endsWith("_")) {
-				stem = stem.substring(0, stem.length() - 1);
-			}
-			cleaned = stem.isBlank() ? ext.substring(1) : stem + ext;
-		}
-		if (cleaned.isBlank()) {
+		if (base.isBlank()) {
 			return fallback;
 		}
 
-		if (cleaned.length() > MAX_FILENAME_LENGTH) {
-			int dotIndex = cleaned.lastIndexOf('.');
-			if (dotIndex > 0 && dotIndex < cleaned.length() - 1) {
-				String ext = cleaned.substring(dotIndex).toLowerCase(Locale.ROOT);
-				int stemMax = Math.max(1, MAX_FILENAME_LENGTH - ext.length());
-				cleaned = cleaned.substring(0, Math.min(dotIndex, stemMax)) + ext;
+		int lastDot = base.lastIndexOf('.');
+		String rawStem = lastDot > 0 ? base.substring(0, lastDot) : base;
+		String rawExt = lastDot > 0 ? base.substring(lastDot + 1) : "";
+
+		String ext;
+		if (VALID_EXTENSION.matcher(rawExt).matches()) {
+			ext = rawExt.toLowerCase(Locale.ROOT);
+		}
+		else {
+			if (!rawExt.isEmpty()) {
+				rawStem = base;
 			}
-			else {
-				cleaned = cleaned.substring(0, MAX_FILENAME_LENGTH);
+			ext = format.extension();
+		}
+
+		String stem = cleanStem(rawStem);
+		if (stem.isEmpty()) {
+			return "original." + ext;
+		}
+
+		int maxStemLength = MAX_FILENAME_LENGTH - 1 - ext.length();
+		if (stem.length() > maxStemLength) {
+			stem = cleanStem(stem.substring(0, maxStemLength));
+			if (stem.isEmpty()) {
+				return "original." + ext;
 			}
 		}
 
-		if (!cleaned.contains(".")) {
-			return cleaned + "." + format.extension();
+		return stem + "." + ext;
+	}
+
+	private static String cleanStem(String rawStem) {
+		String cleaned = UNSAFE_FILENAME_CHARS.matcher(rawStem).replaceAll("_");
+		cleaned = MULTIPLE_UNDERSCORES.matcher(cleaned).replaceAll("_");
+		cleaned = MULTIPLE_DOTS.matcher(cleaned).replaceAll(".");
+		int start = 0;
+		int end = cleaned.length();
+		while (start < end && (cleaned.charAt(start) == '.' || cleaned.charAt(start) == '_')) {
+			start++;
 		}
-		return cleaned;
+		while (end > start && (cleaned.charAt(end - 1) == '.' || cleaned.charAt(end - 1) == '_')) {
+			end--;
+		}
+		return cleaned.substring(start, end);
 	}
 
 	private static boolean startsWith(byte[] content, byte[] prefix, int offset) {

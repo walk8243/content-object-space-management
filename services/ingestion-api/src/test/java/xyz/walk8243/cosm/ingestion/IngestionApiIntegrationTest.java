@@ -67,6 +67,7 @@ class IngestionApiIntegrationTest {
 	private static final List<String> PUBLISHED_JOBS = new CopyOnWriteArrayList<>();
 	private static final List<QueuedResult> RESULT_QUEUE = new CopyOnWriteArrayList<>();
 	private static final List<String> ACKNOWLEDGED_IDS = new CopyOnWriteArrayList<>();
+	private static final AtomicBoolean FAIL_STORAGE = new AtomicBoolean(false);
 	private static final AtomicBoolean FAIL_PUBLISH = new AtomicBoolean(false);
 	private static final HttpServer FAKE_GCP = startFakeGcpServer();
 
@@ -102,6 +103,7 @@ class IngestionApiIntegrationTest {
 		PUBLISHED_JOBS.clear();
 		RESULT_QUEUE.clear();
 		ACKNOWLEDGED_IDS.clear();
+		FAIL_STORAGE.set(false);
 		FAIL_PUBLISH.set(false);
 	}
 
@@ -245,6 +247,79 @@ class IngestionApiIntegrationTest {
 		assertEquals("failed", thumb.path("status").asString());
 		assertNotNull(thumb.path("errorMessage").asString());
 		assertNull(findType(pubFailObj.path("types"), "missing_type"));
+
+		// When Cloud Storage upload fails, API returns 502 and does not create an orphan DB record.
+		FAIL_PUBLISH.set(false);
+		FAIL_STORAGE.set(true);
+		JsonNode storageErr = uploadMultipart(DEFAULT_SPACE_ID, "storagefail.png", "image/png", MINIMAL_PNG, 502);
+		assertEquals("storage_upload_failed", storageErr.path("error").asString());
+		JsonNode listAfterStorageFail = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects");
+		for (JsonNode obj : listAfterStorageFail) {
+			assertTrue(!"storagefail.png".equals(obj.path("name").asString()));
+		}
+	}
+
+	@Test
+	void supportsCorsPreflightAndReturnsExpectedGetErrors() throws Exception {
+		try (HttpClient client = HttpClient.newHttpClient()) {
+			HttpResponse<String> preflight = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects"))
+							.method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+							.header("Origin", "http://localhost:3000")
+							.header("Access-Control-Request-Method", "POST")
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(200, preflight.statusCode());
+			assertEquals("http://localhost:3000",
+					preflight.headers().firstValue("Access-Control-Allow-Origin").orElse(""));
+			assertTrue(preflight.headers().firstValue("Access-Control-Allow-Methods")
+					.orElse("").contains("POST"));
+
+			HttpResponse<String> corsGet = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces"))
+							.header("Origin", "http://localhost:3000")
+							.GET()
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(200, corsGet.statusCode());
+			assertEquals("http://localhost:3000",
+					corsGet.headers().firstValue("Access-Control-Allow-Origin").orElse(""));
+			assertTrue(corsGet.headers().firstValue("Access-Control-Expose-Headers")
+					.orElse("").contains("Location"));
+
+			UUID missingId = UUID.fromString("99999999-9999-9999-9999-999999999999");
+			HttpResponse<String> missingSpace = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/" + missingId + "/objects"))
+							.GET()
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(404, missingSpace.statusCode());
+
+			HttpResponse<String> missingObject = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/"
+									+ DEFAULT_SPACE_ID + "/objects/" + missingId))
+							.GET()
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(404, missingObject.statusCode());
+
+			HttpResponse<String> invalidUuid = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/not-a-uuid/objects"))
+							.GET()
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(400, invalidUuid.statusCode());
+		}
 	}
 
 	private JsonNode getJson(String path) throws Exception {
@@ -300,6 +375,10 @@ class IngestionApiIntegrationTest {
 				String query = exchange.getRequestURI().getRawQuery();
 				String name = extractQueryParam(query, "name");
 				byte[] body = exchange.getRequestBody().readAllBytes();
+				if (FAIL_STORAGE.get()) {
+					sendJson(exchange, 500, "{\"error\":\"simulated storage failure\"}");
+					return;
+				}
 				STORED_OBJECTS.put(name, body);
 				sendJson(exchange, 200, "{\"name\":\"" + name + "\"}");
 			});
