@@ -38,11 +38,11 @@
 
 | 観点 | 方式 A: Transactional Outbox（Spring Boot 内蔵ポーリングリレー型） | 方式 B: Transactional Outbox（CDC / Debezium ログテーリング型） | 方式 C: Cloud Storage (GCS) イベントトリガー単体 | 方式 D: `object_types (status='pending')` 定期スキャン補償単体 |
 | :--- | :--- | :--- | :--- | :--- |
-| **DB と発行の原子性** | ◎ 同一 PostgreSQL トランザクションで保証 | ◎ 同一 PostgreSQL トランザクションで保証 | × DB 上の `job_id`・変換パラメータと原子的に連携不可 | △ 未発行ジョブの判定根拠がなく推測依存 |
+| **DB と発行の原子性** | ◎ 同一 Cloud SQL (PostgreSQL) トランザクションで保証 | ◎ 同一 Cloud SQL (PostgreSQL) トランザクションで保証 | × DB 上の `job_id`・変換パラメータと原子的に連携不可 | △ 未発行ジョブの判定根拠がなく推測依存 |
 | **#43 再変換・型追加への対応** | ◎ 新規ファイル PUT なしでも利用可能 | ◎ 新規ファイル PUT なしでも利用可能 | × 新規オブジェクト作成が発生しないため起動不可 | △ 長時間待機中・変換中ジョブと誤認しやすい |
 | **#3 スキャン後連携への対応** | ◎ スキャン結果反映と同一 Tx で Outbox 記録 | ◎ スキャン結果反映と同一 Tx で Outbox 記録 | △ Quarantine→スキャン起動には最適だが変換発行の汎用解には不十分 | △ 状態判別が困難 |
-| **追加インフラ / 運用コスト** | ◎ 不要（既存 Spring Boot + Cloud SQL のみ） | × Debezium / Kafka Connect 等の運用基盤が必要 | ○ Pub/Sub 通知設定が必要 | ◎ 不要 |
-| **GKE マルチレプリカ耐性** | ◎ `FOR UPDATE SKIP LOCKED` + リース期限で安全に並列動作 | ○ コネクタ側での単一リーダー/冗長構成管理が必要 | ◎ Cloud Storage 側でイベント生成 | × 重複再投入が大量発生するリスク |
+| **追加インフラ / 運用コスト** | ◎ 不要（既存 Spring Boot + Cloud SQL (PostgreSQL) のみ） | × Debezium / Kafka Connect 等の運用基盤が必要 | ○ Cloud Pub/Sub 通知設定が必要 | ◎ 不要 |
+| **GKE マルチレプリカ耐性** | ◎ `FOR UPDATE SKIP LOCKED` + リース期限で安全に並列動作 | ○ コネクタ側での単一リーダー/冗長構成管理が必要 | ◎ Cloud Storage (GCS) 側でイベント生成 | × 重複再投入が大量発生するリスク |
 | **配信レイテンシ** | ○ 数百 ms〜数秒（ポーリング間隔・即時 Wakeup ヒントで調整可） | ◎ ミリ秒〜サブ秒 | ○ サブ秒〜数秒 | × タイムアウト閾値待ち（分単位） |
 | **採否** | **採用** | 不採用 | 不採用（変換発行の汎用対策として） | 不採用 |
 
@@ -50,11 +50,11 @@
 
 - **方式 A（採用）: Transactional Outbox パターン（Spring Boot 内蔵ポーリングリレー型）**
   - `objects` / `object_types` の保存・更新と同一の Cloud SQL (PostgreSQL) トランザクションで `outbox_events` テーブルへイベントを記録し、Spring Boot 内蔵の `@Scheduled` ポーリングリレーが非同期に Cloud Pub/Sub へ Publish する。
-  - 追加ミドルウェアを導入せずにローカル開発環境（Docker Compose）と本番環境（GKE）で同一ロジックを動作させられ、`AGENTS.md` の「ポータビリティと開発効率」「シンプルさの追求」に合致する。
+  - 追加ミドルウェアを導入せずにローカル開発環境（Docker Compose）と本番環境（GKE）で同一ロジックを動作させられ、`README.md` の基本方針（「ポータビリティと開発効率」）および `AGENTS.md` のアーキテクチャ方針に合致する。
 - **方式 B（不採用）: Transactional Outbox パターン（CDC / Debezium ログテーリング型）**
-  - PostgreSQL の WAL を Debezium 等で購読する方式は低レイテンシだが、CDC 基盤・レプリケーションスロット監視・スキーマ変更追従の運用負荷が過大であり、現時点のメディア変換（非同期数秒〜数分スケール）要件に対して過剰設計である。
+  - Cloud SQL (PostgreSQL) の WAL を Debezium 等で購読する方式は低レイテンシだが、CDC 基盤・レプリケーションスロット監視・スキーマ変更追従の運用負荷が過大であり、現時点のメディア変換（非同期数秒〜数分スケール）要件に対して過剰設計である。
 - **方式 C（不採用）: Cloud Storage (GCS) イベントトリガー単体**
-  - オブジェクト作成イベント（GCS Pub/Sub 通知等）は、#3 の「Quarantine バケットへの直接 PUT → Virus Scan Worker 起動」には適している。しかし、Cloud Storage (GCS) への新規 PUT を伴わない #43（任意タイミングでの再変換・型追加）を起動できず、DB 上の `job_id` や変換パラメータと原子的に同期することもできないため、変換ジョブ発行の汎用 Dual Write 対策としては不採用とする。
+  - オブジェクト作成イベント（Cloud Storage (GCS) の Cloud Pub/Sub 通知等）は、#3 の「Quarantine バケットへの直接 PUT → Virus Scan Worker 起動」には適している。しかし、Cloud Storage (GCS) への新規 PUT を伴わない #43（任意タイミングでの再変換・型追加）を起動できず、DB 上の `job_id` や変換パラメータと原子的に同期することもできないため、変換ジョブ発行の汎用 Dual Write 対策としては不採用とする。
 - **方式 D（不採用）: `object_types (status='pending')` 定期スキャン補償単体**
   - Outbox テーブルを持たずに長時間 `pending` の行を再 Publish する場合、「まだ Publish されていない `pending`」と「Publish 済みで Cloud Pub/Sub キュー待機中、あるいは動画変換で長時間処理中の `pending`」を区別できない。結果として高負荷時や長時間変換時に不要な重複ジョブを大量投入してしまうため不採用とする。
 
@@ -66,14 +66,14 @@
 
 ### 3.1 Outbox テーブルスキーマ案 (`outbox_events`)
 
-Flyway マイグレーション（#55 にて追加）で以下のテーブルと部分インデックスを作成する。
+Flyway マイグレーション（#55 にて追加）で以下のテーブルとインデックスを作成する。
 
 ```sql
 CREATE TABLE IF NOT EXISTS outbox_events (
     id UUID PRIMARY KEY,
     event_type VARCHAR(64) NOT NULL,
     topic VARCHAR(255) NOT NULL,
-    job_id UUID REFERENCES object_types(job_id) ON UPDATE CASCADE ON DELETE SET NULL,
+    job_id UUID REFERENCES object_types(job_id) ON UPDATE SET NULL ON DELETE SET NULL,
     payload JSONB NOT NULL,
     attributes JSONB NOT NULL DEFAULT '{}'::jsonb,
     status VARCHAR(32) NOT NULL CHECK (status IN ('pending', 'processing', 'published', 'failed')),
@@ -101,14 +101,19 @@ CREATE INDEX IF NOT EXISTS idx_outbox_events_processing_lease
 CREATE INDEX IF NOT EXISTS idx_outbox_events_published_cleanup
     ON outbox_events (published_at ASC)
     WHERE status = 'published';
+
+-- 4. object_types 削除・job_id 更新時の外部キー参照整合チェック（Seq Scan 防止）および旧ジョブ整理用
+CREATE INDEX IF NOT EXISTS idx_outbox_events_job_id
+    ON outbox_events (job_id);
 ```
 
 #### 設計上のポイント
 
-- **`job_id` 外部キーの `ON UPDATE CASCADE ON DELETE SET NULL`**:
-  - `objects` の物理削除（カスケード削除）や #43 での再変換時の `job_id` 更新を Outbox レコードが阻害しないようにする。
-  - 最大試行回数超過時に `object_types.status = 'failed'` へ連動更新する紐付けキーとして機能する。
-  - 将来 `object_types` に紐付かない汎用ドメインイベントを発行するケースでも `job_id IS NULL` を許容できる。
+- **`job_id` 外部キーの `ON UPDATE SET NULL ON DELETE SET NULL` と外部キーインデックス**:
+  - `objects` の物理削除（カスケード削除）や #43 での再変換時の `object_types.job_id` 更新を Outbox レコードが阻害しないようにする。
+  - 再変換時に `ON UPDATE CASCADE` を使うと、旧ジョブ（`old_job_id`）の Outbox 行まで `new_job_id` に書き換わってしまい、旧行がリトライ上限超過した際に新ジョブの `object_types` を誤って `failed` に遷移させる競合や、`payload` 内の `jobId` との履歴不整合を招く。`ON UPDATE SET NULL` により旧 Outbox 行を現行 `object_types` から安全に切り離す（元の `jobId` は `payload` / `attributes` 内に不変証跡として残る）。
+  - Cloud SQL (PostgreSQL) は参照元外部キー列に自動インデックスを作成しないため、`ON UPDATE SET NULL` / `ON DELETE SET NULL` 発火時のテーブルフルスキャン（`Seq Scan`）を防ぐ `idx_outbox_events_job_id` を付与する。
+  - 現行ジョブの最大試行回数超過時には `object_types.status = 'failed'` へ連動更新する紐付けキーとして機能し、将来 `object_types` に紐付かない汎用ドメインイベントを発行するケースでも `job_id IS NULL` を許容できる。
 - **部分インデックス（Partial Index）の活用**:
   - 大半の履歴データである `published` 行をポーリング用インデックスから除外し、高頻度のポーリングクエリを常に軽量に保つ。
 
@@ -119,7 +124,8 @@ stateDiagram-v2
     [*] --> pending : 業務トランザクションでINSERT
     pending --> processing : Tx-Claimでロック取得
     processing --> published : Publish成功
-    processing --> pending : 一時失敗またはリース期限切れ再回収
+    processing --> pending : 一時失敗でバックオフ再待機
+    processing --> processing : リース期限切れ再取得
     processing --> failed : 最大試行回数に到達
     published --> [*] : 保持期間経過後にバッチ削除
     failed --> [*] : 調査のため保持
@@ -195,23 +201,25 @@ RETURNING e.id, e.event_type, e.topic, e.job_id, e.payload::text AS payload,
           e.attributes::text AS attributes, e.attempt_count, e.max_attempts;
 ```
 
-   - **`attempt_count` の一貫管理**:
-     - `Tx-Claim` 時点で `attempt_count = attempt_count + 1` をインクリメントすることで、Pod が HTTP Publish 前後や `Tx-Finalize` 前にクラッシュしてリース期限切れ（`locked_until <= :now`）から再回収された場合も確実に試行回数が消費され、無限ループを防止できる。
-     - **終端回収の安全性**: もし `attempt_count >= max_attempts` の状態でリース期限切れから再回収された場合も、追加の無制限リトライに陥らないよう、`Tx-Claim` 直後（または `Tx-Claim` 内）で最大試行超過チェックを行い、すでに `attempt_count > max_attempts` となった行は Publish を行わずにそのまま `failed` 終端遷移へ倒す（`attempt_count` は `<= max_attempts` の試行までを実行する）。
+   - **`attempt_count` の一貫管理とフェンシングトークンとしての役割**:
+     - `Tx-Claim` 時点で `attempt_count = attempt_count + 1` をインクリメントすることで、Pod が HTTP Publish 前後や `Tx-Finalize` 前にクラッシュしてリース期限切れ（`locked_until <= :now`）から再回収された場合も確実に試行回数が消費され、無限ループを防止できる。また、単調増加する `attempt_count` は後続 `Tx-Finalize` で旧リース保持 Pod からの遅延書き込みを弾く**フェンシングトークン**として機能する。
+     - **終端回収の安全性**: もし最終試行（`attempt_count = max_attempts`）中に Pod クラッシュ等でリース期限切れとなり再回収された場合、`Tx-Claim` 後の値は `attempt_count = max_attempts + 1`（`> max_attempts`）となる。追加の無制限リトライに陥らないよう、`Tx-Claim` 直後に `attempt_count > max_attempts` を検知した行は外部 Publish を行わず、そのまま `Tx-Finalize` の終端 `failed` 遷移（`last_error` 未設定時はリース期限切れメッセージを補完）へ倒す（実際の外部 Publish 試行は `attempt_count <= max_attempts` の最大 `max_attempts` 回までに制限される）。
 3. **外部 I/O（DB トランザクション外）**
-   - 取得した各イベントについて Cloud Pub/Sub REST API（`:publish`）を呼び出す。
+   - 取得した各イベント（`attempt_count <= max_attempts`）について Cloud Pub/Sub REST API（`:publish`）を呼び出す。
 4. **Tx-Finalize（短時間結果反映トランザクション）**
+   - **フェンシング条件（全分岐共通）**:
+     - すべての `outbox_events` 更新には `WHERE id = :id AND status = 'processing' AND attempt_count = :claimedAttemptCount` を付与する。GC 停止やネットワーク遅延でリース期限を超過し、別 Pod がすでに再 Claim（`attempt_count` 加算）していた場合は更新件数が `0` となるため、後続の `markTypeFailed` 等を一切実行せず警告ログのみ出力して終了する。
    - **成功時**:
      - `status = 'published'`, `published_at = :now`, `locked_until = NULL`, `last_error = NULL`, `updated_at = :now` に更新する。
    - **失敗時（`attempt_count < max_attempts`）**:
-     - 指数バックオフで次回試行時刻を算出する。
-     - $\text{delayMs} = \min(\text{maxBackoffMs},\; \text{initialBackoffMs} \times 2^{\text{attemptCount} - 1})$
+     - 指数バックオフで次回試行時刻を算出する（シフト演算のオーバーフロー防止のため指数に上限を設ける）。
+     - `delayMs = min(maxBackoffMs, initialBackoffMs * 2^(min(attemptCount - 1, 30)))`
      - `status = 'pending'`, `locked_until = NULL`, `next_attempt_at = :now + delayMs`, `last_error = :errorMessage`, `updated_at = :now` に更新する。
    - **最大試行回数到達時（`attempt_count >= max_attempts`）**:
      - **同一トランザクション内**で以下を実行し、`object_types.status = 'pending'` の永久滞留を防ぐ。
-       1. `outbox_events` を `status = 'failed'`, `locked_until = NULL`, `last_error = :errorMessage`, `updated_at = :now` に更新する。
-       2. `job_id IS NOT NULL` の場合、`CosmObjectRepository#markTypeFailed(jobId, ...)`（`WHERE job_id = :jobId AND status NOT IN ('ready', 'failed')` ガード付き）を呼び出し、対象 `object_types.status` を `failed` に遷移させる。
-       3. すでに Conversion Worker からの結果反映で `ready` / `failed` の終端状態に到達している場合は、`NOT IN ('ready', 'failed')` ガードにより状態を上書きしない。
+       1. 上記フェンシング条件付きで `outbox_events` を `status = 'failed'`, `locked_until = NULL`, `last_error = :errorMessage`, `updated_at = :now` に更新する。
+       2. 手順 1 の更新件数が `1` かつ `job_id IS NOT NULL` の場合、`CosmObjectRepository#markTypeFailed(jobId, ...)`（`WHERE job_id = :jobId AND status NOT IN ('ready', 'failed')` ガード付き）を呼び出し、対象 `object_types.status` を `failed` に遷移させる。
+       3. すでに Conversion Worker からの結果反映で `ready` / `failed` の終端状態に到達している場合や、#43 の再変換で `object_types.job_id` が新ジョブへ更新済みの場合は、`WHERE job_id = :jobId AND status NOT IN ('ready', 'failed')` 条件により状態を上書きしない。
 
 ### 3.4 設定プロパティ設計案 (`application.yaml` / `CosmProperties`)
 
@@ -238,7 +246,23 @@ cosm:
 
 ### 3.5 送信済みレコードの保持・クリーンアップ方針
 
-- `status = 'published'` かつ `published_at < NOW() - retentionHours`（デフォルト 168 時間 = 7 日）のレコードを、`LIMIT :batchSize`（デフォルト 1000 件）付きのバッチ `DELETE` で定期削除し、テーブル肥大化を防ぐ。
+- `status = 'published'` かつ `published_at < :cutoff`（`NOW() - retentionHours`、デフォルト 168 時間 = 7 日）のレコードを、テーブル肥大化防止のため定期バッチ削除する。Cloud SQL (PostgreSQL) では `DELETE ... LIMIT` 構文を直接記述できないため、`idx_outbox_events_published_cleanup` と `FOR UPDATE SKIP LOCKED`（複数 Pod 同時実行時のロック競合回避）を用いた以下の CTE バッチ削除クエリ（デフォルト 1000 件単位）を使用する。
+
+```sql
+WITH expired AS (
+    SELECT id
+    FROM outbox_events
+    WHERE status = 'published'
+      AND published_at < :cutoff
+    ORDER BY published_at ASC
+    LIMIT :batchSize
+    FOR UPDATE SKIP LOCKED
+)
+DELETE FROM outbox_events AS e
+USING expired
+WHERE e.id = expired.id;
+```
+
 - `status = 'failed'` のレコードは障害原因調査・手動リカバリ判断の証跡とするため、自動削除の対象外とする。
 
 ---
@@ -262,7 +286,7 @@ cosm:
 
 ### 4.2 JSONB 文字列の二重シリアライズ回避
 
-現行の `PubSubClient#publishJson(String topic, Object payload)` は内部で `objectMapper.writeValueAsBytes(payload)` を実行する。PostgreSQL の `JSONB` カラムから文字列として取得した JSON をそのまま `publishJson` に渡すと、**JSON 文字列リテラルとして二重にエスケープ・シリアライズ**されてしまい、Rust 製 Conversion Worker の `serde_json::from_str::<ConversionJobMessage>` でデシリアライズ失敗（Poison Message として破棄）となる。
+現行の `PubSubClient#publishJson(String topic, Object payload)` は内部で `objectMapper.writeValueAsBytes(payload)` を実行する。Cloud SQL (PostgreSQL) の `JSONB` カラムから文字列として取得した JSON をそのまま `publishJson` に渡すと、**JSON 文字列リテラルとして二重にエスケープ・シリアライズ**されてしまい、Rust 製 Conversion Worker の `serde_json::from_str::<ConversionJobMessage>` でデシリアライズ失敗（Poison Message として破棄）となる。
 
 そのため、`PubSubClient` / `GcpRestPubSubClient` には、シリアライズ済み JSON 文字列と任意の `attributes`（例: `outboxEventId`, `eventType`, `jobId`）をそのまま UTF-8 バイト列 → Base64 エンコードして送信する `publishRawJson(String topic, String rawJsonPayload, Map<String, String> attributes)` 相当のメソッドを追加する。
 
@@ -289,7 +313,7 @@ Outbox リレーは、以下の理由から **At-least-once（少なくとも 1 
 | **#55** | Ingestion API (Spring Boot) | 本 ADR で定義した `outbox_events` テーブル・2 フェーズリレー・`publishRawJson`・クリーンアップ処理・Testcontainers 統合テストの実装を担う。 |
 | **#2** | Conversion Worker (Rust) | 重複配信を前提とした信頼性設計を担う。現行 Worker も不変 ID パス（`/{space_id}/{object_id}/{type_name}/{job_id}/<filename>`）への上書き出力であり、`ConversionResultService` も終端状態ガード（`NOT IN ('ready', 'failed')`）を持つため短時間画像変換では結果整合が保たれる。長時間動画変換時の Ack Deadline 延長（Lease 管理）、`job_id` による事前重複排除、Worker 側リトライ上限と DLQ（Dead Letter Topic）は #2 のスコープとする。 |
 | **#3** | Virus Scan Worker / Ingestion API | Quarantine バケットへの直接 PUT → Virus Scan Worker 起動は Cloud Storage (GCS) のイベント通知が担う。Ingestion API がスキャン結果（`Clean`）イベントを Cloud Pub/Sub から受信した際は、**「DB 状態更新 ＋ `outbox_events` INSERT」を単一トランザクションでコミットした後にのみ**スキャン結果メッセージを Ack する。 |
-| **#43** | Ingestion API / Conversion Worker / Web UI | Cloud Storage (GCS) への新規アップロードを伴わない任意タイミング再変換・型追加 API では、**「`object_types`（新 `job_id`, `status = 'pending'`）更新/追加 ＋ `outbox_events` INSERT」を単一トランザクションで実行**するだけで、共通の Outbox リレーをそのまま再利用する。 |
+| **#43** | Ingestion API / Conversion Worker / Web UI | Cloud Storage (GCS) への新規アップロードを伴わない任意タイミング再変換・型追加 API では、**「旧 `job_id` に紐付く未送信（`status = 'pending'`）の `outbox_events` が残っていれば削除したうえで、`object_types`（新 `job_id`, `status = 'pending'`）更新/追加 ＋ 新 `outbox_events` INSERT」を単一トランザクションで実行**するだけで、共通の Outbox リレーをそのまま安全に再利用できる（`object_types.job_id` 更新に伴い、旧 Outbox 履歴行の `job_id` は `ON UPDATE SET NULL` で自動的に切り離される）。 |
 
 ---
 
