@@ -109,6 +109,20 @@ jobs:
     if: needs.changes.outputs.ingestion_api == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: cosm
+          POSTGRES_USER: cosm
+          POSTGRES_PASSWORD: cosm_local_dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cosm -d cosm"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: services/ingestion-api
@@ -138,6 +152,13 @@ jobs:
           port: "8080"
           health-path: /actuator/health
           expected-body: '"status":"UP"'
+          timeout-seconds: "60"
+          docker-args: >-
+            --add-host=host.docker.internal:host-gateway
+            -e SPRING_DATASOURCE_URL=jdbc:postgresql://host.docker.internal:5432/cosm
+            -e SPRING_DATASOURCE_USERNAME=cosm
+            -e SPRING_DATASOURCE_PASSWORD=cosm_local_dev
+            -e COSM_PUBSUB_RESULTS_POLLER_ENABLED=false
 
   conversion-worker:
     name: Conversion Worker (Rust)

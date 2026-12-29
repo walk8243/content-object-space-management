@@ -1,0 +1,460 @@
+package xyz.walk8243.cosm.ingestion;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
+import xyz.walk8243.cosm.ingestion.pubsub.ConversionResultPoller;
+
+@Testcontainers
+@SpringBootTest(
+		webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+		properties = "cosm.pubsub.results-poller.enabled=false"
+)
+class IngestionApiIntegrationTest {
+
+	private static final UUID DEFAULT_SPACE_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
+	private static final byte[] MINIMAL_PNG = new byte[] {
+			(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+			0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+			0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+			0x08, 0x02, 0x00, 0x00, 0x00, (byte) 0x90, 0x77, 0x53,
+			(byte) 0xDE
+	};
+	private static final byte[] MINIMAL_JPEG = new byte[] {
+			(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00
+	};
+	private static final byte[] MINIMAL_WEBP = new byte[] {
+			'R', 'I', 'F', 'F', 0x10, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '
+	};
+
+	private static final ObjectMapper JSON = JsonMapper.builder().build();
+	private static final Map<String, byte[]> STORED_OBJECTS = new ConcurrentHashMap<>();
+	private static final List<String> PUBLISHED_JOBS = new CopyOnWriteArrayList<>();
+	private static final List<QueuedResult> RESULT_QUEUE = new CopyOnWriteArrayList<>();
+	private static final List<String> ACKNOWLEDGED_IDS = new CopyOnWriteArrayList<>();
+	private static final AtomicBoolean FAIL_STORAGE = new AtomicBoolean(false);
+	private static final AtomicBoolean FAIL_PUBLISH = new AtomicBoolean(false);
+	private static final HttpServer FAKE_GCP = startFakeGcpServer();
+
+	@Container
+	@ServiceConnection
+	static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17-alpine");
+
+	@LocalServerPort
+	private int port;
+
+	@Autowired
+	private ConversionResultPoller resultPoller;
+
+	@DynamicPropertySource
+	static void registerProperties(DynamicPropertyRegistry registry) {
+		String base = "http://127.0.0.1:" + FAKE_GCP.getAddress().getPort();
+		registry.add("cosm.storage.base-url", () -> base);
+		registry.add("cosm.pubsub.base-url", () -> base);
+		registry.add("cosm.storage.verified-bucket", () -> "cosm-verified-local");
+		registry.add("cosm.gcp-project-id", () -> "cosm-local");
+		registry.add("cosm.pubsub.conversion-jobs-topic", () -> "cosm-conversion-jobs");
+		registry.add("cosm.pubsub.conversion-results-subscription", () -> "cosm-conversion-results-ingestion");
+	}
+
+	@AfterAll
+	static void stopServer() {
+		FAKE_GCP.stop(0);
+	}
+
+	@BeforeEach
+	void resetFakes() {
+		STORED_OBJECTS.clear();
+		PUBLISHED_JOBS.clear();
+		RESULT_QUEUE.clear();
+		ACKNOWLEDGED_IDS.clear();
+		FAIL_STORAGE.set(false);
+		FAIL_PUBLISH.set(false);
+	}
+
+	@Test
+	void listsDefaultSeededSpace() throws Exception {
+		try (HttpClient client = HttpClient.newHttpClient()) {
+			HttpResponse<String> response = client.send(
+					HttpRequest.newBuilder().uri(URI.create("http://localhost:" + port + "/api/v1/spaces")).GET().build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(200, response.statusCode());
+			JsonNode spaces = JSON.readTree(response.body());
+			assertTrue(spaces.isArray());
+			assertTrue(spaces.size() >= 1);
+			assertEquals(DEFAULT_SPACE_ID.toString(), spaces.get(0).path("id").asString());
+			assertEquals("default", spaces.get(0).path("slug").asString());
+		}
+	}
+
+	@Test
+	void uploadsImagesPublishesJobsAndAppliesReadyAndFailedResultsIdempotently() throws Exception {
+		JsonNode pngCreated = uploadMultipart(DEFAULT_SPACE_ID, "sample.png", "image/png", MINIMAL_PNG, 201);
+		String objectId = pngCreated.path("id").asString();
+		assertEquals("active", pngCreated.path("status").asString());
+
+		JsonNode types = pngCreated.path("types");
+		assertEquals(2, types.size());
+		JsonNode original = findType(types, "original");
+		JsonNode thumbnail = findType(types, "thumbnail_png");
+		assertEquals("ready", original.path("status").asString());
+		assertEquals("pending", thumbnail.path("status").asString());
+
+		String expectedOriginalKey = DEFAULT_SPACE_ID + "/" + objectId + "/original/"
+				+ original.path("jobId").asString() + "/sample.png";
+		assertEquals(expectedOriginalKey, original.path("storageObjectKey").asString());
+		assertArrayEquals(MINIMAL_PNG, STORED_OBJECTS.get(expectedOriginalKey));
+
+		assertEquals(1, PUBLISHED_JOBS.size());
+		JsonNode job = JSON.readTree(PUBLISHED_JOBS.get(0));
+		String thumbnailJobId = thumbnail.path("jobId").asString();
+		assertEquals(thumbnailJobId, job.path("jobId").asString());
+		assertEquals(DEFAULT_SPACE_ID.toString(), job.path("spaceId").asString());
+		assertEquals(objectId, job.path("objectId").asString());
+		assertEquals("thumbnail_png", job.path("targetType").asString());
+		assertEquals("cosm-verified-local", job.path("sourceBucket").asString());
+		assertEquals(expectedOriginalKey, job.path("sourceObjectKey").asString());
+		assertEquals("image/png", job.path("sourceContentType").asString());
+		assertEquals(320, job.path("params").path("maxLongEdge").asInt());
+		assertEquals("png", job.path("params").path("format").asString());
+
+		String targetKey = job.path("targetObjectKey").asString();
+		String readyEventJson = JSON.writeValueAsString(Map.ofEntries(
+				Map.entry("jobId", thumbnailJobId),
+				Map.entry("spaceId", DEFAULT_SPACE_ID.toString()),
+				Map.entry("objectId", objectId),
+				Map.entry("targetType", "thumbnail_png"),
+				Map.entry("status", "ready"),
+				Map.entry("outputBucket", "cosm-verified-local"),
+				Map.entry("outputObjectKey", targetKey),
+				Map.entry("outputFilename", "thumbnail.png"),
+				Map.entry("contentType", "image/png"),
+				Map.entry("sizeBytes", 4321),
+				Map.entry("width", 320),
+				Map.entry("height", 240),
+				Map.entry("completedAt", "2026-12-29T00:00:01Z")
+		));
+		RESULT_QUEUE.add(new QueuedResult("ack-ready-1", "msg-1", readyEventJson));
+		RESULT_QUEUE.add(new QueuedResult("ack-ready-dup", "msg-2", readyEventJson));
+
+		assertEquals(2, resultPoller.pollOnce());
+		assertEquals(List.of("ack-ready-1", "ack-ready-dup"), ACKNOWLEDGED_IDS);
+
+		JsonNode fetched = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + objectId);
+		JsonNode readyThumb = findType(fetched.path("types"), "thumbnail_png");
+		assertEquals("ready", readyThumb.path("status").asString());
+		assertEquals(targetKey, readyThumb.path("storageObjectKey").asString());
+		assertEquals(4321L, readyThumb.path("sizeBytes").asLong());
+		assertEquals(320, readyThumb.path("metadata").path("width").asInt());
+		assertEquals(240, readyThumb.path("metadata").path("height").asInt());
+
+		// JPEG & WebP uploads + failed conversion result path
+		uploadMultipart(DEFAULT_SPACE_ID, "photo.jpg", "image/jpeg", MINIMAL_JPEG, 201);
+		JsonNode webpCreated = uploadMultipart(DEFAULT_SPACE_ID, "pic.webp", "image/webp", MINIMAL_WEBP, 201);
+		String webpObjectId = webpCreated.path("id").asString();
+		String webpJobId = findType(webpCreated.path("types"), "thumbnail_png").path("jobId").asString();
+
+		String failedEventJson = JSON.writeValueAsString(Map.of(
+				"jobId", webpJobId,
+				"spaceId", DEFAULT_SPACE_ID.toString(),
+				"objectId", webpObjectId,
+				"targetType", "thumbnail_png",
+				"status", "failed",
+				"errorMessage", "corrupted image",
+				"completedAt", "2026-12-29T00:00:02Z"
+		));
+		RESULT_QUEUE.add(new QueuedResult("ack-fail-1", "msg-3", failedEventJson));
+		assertEquals(1, resultPoller.pollOnce());
+
+		JsonNode webpFetched = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + webpObjectId);
+		JsonNode failedThumb = findType(webpFetched.path("types"), "thumbnail_png");
+		assertEquals("failed", failedThumb.path("status").asString());
+		assertEquals("corrupted image", failedThumb.path("errorMessage").asString());
+		assertTrue(failedThumb.path("storageObjectKey").isNull() || failedThumb.path("storageObjectKey").asString().isEmpty());
+
+		// Malformed event is acknowledged to prevent poison-message loop
+		RESULT_QUEUE.add(new QueuedResult("ack-poison", "msg-4", "{invalid json"));
+		assertEquals(1, resultPoller.pollOnce());
+		assertTrue(ACKNOWLEDGED_IDS.contains("ack-poison"));
+
+		JsonNode list = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects");
+		assertTrue(list.isArray());
+		assertTrue(list.size() >= 3);
+	}
+
+	@Test
+	void rejectsInvalidUploadsAndMarksThumbnailFailedOnPublishError() throws Exception {
+		uploadMultipart(DEFAULT_SPACE_ID, "empty.png", "image/png", new byte[0], 400);
+		uploadMultipart(DEFAULT_SPACE_ID, "fake.png", "image/png", "not-a-png".getBytes(StandardCharsets.UTF_8), 415);
+
+		byte[] oversized = new byte[10 * 1024 * 1024 + 1];
+		System.arraycopy(MINIMAL_PNG, 0, oversized, 0, MINIMAL_PNG.length);
+		uploadMultipart(DEFAULT_SPACE_ID, "big.png", "image/png", oversized, 413);
+
+		UUID unknownSpace = UUID.fromString("99999999-9999-9999-9999-999999999999");
+		uploadMultipart(unknownSpace, "sample.png", "image/png", MINIMAL_PNG, 404);
+
+		// When Pub/Sub publish fails, API returns 502 and thumbnail_png transitions to failed.
+		FAIL_PUBLISH.set(true);
+		uploadMultipart(DEFAULT_SPACE_ID, "pubfail.png", "image/png", MINIMAL_PNG, 502);
+
+		JsonNode list = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects");
+		JsonNode pubFailObj = null;
+		for (JsonNode obj : list) {
+			if ("pubfail.png".equals(obj.path("name").asString())) {
+				pubFailObj = obj;
+				break;
+			}
+		}
+		assertNotNull(pubFailObj);
+		JsonNode thumb = findType(pubFailObj.path("types"), "thumbnail_png");
+		assertEquals("failed", thumb.path("status").asString());
+		assertNotNull(thumb.path("errorMessage").asString());
+		assertNull(findType(pubFailObj.path("types"), "missing_type"));
+
+		// When Cloud Storage upload fails, API returns 502 and does not create an orphan DB record.
+		FAIL_PUBLISH.set(false);
+		FAIL_STORAGE.set(true);
+		JsonNode storageErr = uploadMultipart(DEFAULT_SPACE_ID, "storagefail.png", "image/png", MINIMAL_PNG, 502);
+		assertEquals("storage_upload_failed", storageErr.path("error").asString());
+		JsonNode listAfterStorageFail = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects");
+		for (JsonNode obj : listAfterStorageFail) {
+			assertTrue(!"storagefail.png".equals(obj.path("name").asString()));
+		}
+	}
+
+	@Test
+	void supportsCorsPreflightAndReturnsExpectedGetErrors() throws Exception {
+		try (HttpClient client = HttpClient.newHttpClient()) {
+			HttpResponse<String> preflight = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects"))
+							.method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+							.header("Origin", "http://localhost:3000")
+							.header("Access-Control-Request-Method", "POST")
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(200, preflight.statusCode());
+			assertEquals("http://localhost:3000",
+					preflight.headers().firstValue("Access-Control-Allow-Origin").orElse(""));
+			assertTrue(preflight.headers().firstValue("Access-Control-Allow-Methods")
+					.orElse("").contains("POST"));
+
+			HttpResponse<String> corsGet = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces"))
+							.header("Origin", "http://localhost:3000")
+							.GET()
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(200, corsGet.statusCode());
+			assertEquals("http://localhost:3000",
+					corsGet.headers().firstValue("Access-Control-Allow-Origin").orElse(""));
+			assertTrue(corsGet.headers().firstValue("Access-Control-Expose-Headers")
+					.orElse("").contains("Location"));
+
+			UUID missingId = UUID.fromString("99999999-9999-9999-9999-999999999999");
+			HttpResponse<String> missingSpace = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/" + missingId + "/objects"))
+							.GET()
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(404, missingSpace.statusCode());
+
+			HttpResponse<String> missingObject = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/"
+									+ DEFAULT_SPACE_ID + "/objects/" + missingId))
+							.GET()
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(404, missingObject.statusCode());
+
+			HttpResponse<String> invalidUuid = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/not-a-uuid/objects"))
+							.GET()
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(400, invalidUuid.statusCode());
+		}
+	}
+
+	private JsonNode getJson(String path) throws Exception {
+		try (HttpClient client = HttpClient.newHttpClient()) {
+			HttpResponse<String> response = client.send(
+					HttpRequest.newBuilder().uri(URI.create("http://localhost:" + port + path)).GET().build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(200, response.statusCode(), () -> "GET " + path + " failed: " + response.body());
+			return JSON.readTree(response.body());
+		}
+	}
+
+	private JsonNode uploadMultipart(UUID spaceId, String filename, String contentType, byte[] data, int expectedStatus)
+			throws Exception {
+		String boundary = "----CosmTestBoundary";
+		ByteArrayOutputStream out = new ByteArrayOutputStream();
+		out.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+		out.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n")
+				.getBytes(StandardCharsets.UTF_8));
+		out.write(("Content-Type: " + contentType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+		out.write(data);
+		out.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+
+		try (HttpClient client = HttpClient.newHttpClient()) {
+			HttpResponse<String> response = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/" + spaceId + "/objects"))
+							.header("Content-Type", "multipart/form-data; boundary=" + boundary)
+							.POST(HttpRequest.BodyPublishers.ofByteArray(out.toByteArray()))
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(expectedStatus, response.statusCode(),
+					() -> "Unexpected status for " + filename + ": " + response.body());
+			return JSON.readTree(response.body());
+		}
+	}
+
+	private static JsonNode findType(JsonNode typesArray, String typeName) {
+		for (JsonNode node : typesArray) {
+			if (typeName.equals(node.path("typeName").asString())) {
+				return node;
+			}
+		}
+		return null;
+	}
+
+	private static HttpServer startFakeGcpServer() {
+		try {
+			HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+			server.createContext("/upload/storage/v1/b/", exchange -> {
+				String query = exchange.getRequestURI().getRawQuery();
+				String name = extractQueryParam(query, "name");
+				byte[] body = exchange.getRequestBody().readAllBytes();
+				if (FAIL_STORAGE.get()) {
+					sendJson(exchange, 500, "{\"error\":\"simulated storage failure\"}");
+					return;
+				}
+				STORED_OBJECTS.put(name, body);
+				sendJson(exchange, 200, "{\"name\":\"" + name + "\"}");
+			});
+			server.createContext("/v1/projects/cosm-local/topics/cosm-conversion-jobs:publish", exchange -> {
+				byte[] body = exchange.getRequestBody().readAllBytes();
+				if (FAIL_PUBLISH.get()) {
+					sendJson(exchange, 500, "{\"error\":\"simulated publish failure\"}");
+					return;
+				}
+				JsonNode root = JSON.readTree(body);
+				for (JsonNode msg : root.path("messages")) {
+					String decoded = new String(
+							Base64.getDecoder().decode(msg.path("data").asString()),
+							StandardCharsets.UTF_8);
+					PUBLISHED_JOBS.add(decoded);
+				}
+				sendJson(exchange, 200, "{\"messageIds\":[\"1\"]}");
+			});
+			server.createContext("/v1/projects/cosm-local/subscriptions/cosm-conversion-results-ingestion:pull",
+					exchange -> {
+						exchange.getRequestBody().readAllBytes();
+						if (RESULT_QUEUE.isEmpty()) {
+							sendJson(exchange, 200, "{}");
+							return;
+						}
+						List<Map<String, Object>> items = new CopyOnWriteArrayList<>();
+						while (!RESULT_QUEUE.isEmpty()) {
+							QueuedResult item = RESULT_QUEUE.remove(0);
+							String b64 = Base64.getEncoder()
+									.encodeToString(item.data().getBytes(StandardCharsets.UTF_8));
+							items.add(Map.of(
+									"ackId", item.ackId(),
+									"message", Map.of("messageId", item.messageId(), "data", b64)
+							));
+						}
+						sendJson(exchange, 200, JSON.writeValueAsString(Map.of("receivedMessages", items)));
+					});
+			server.createContext("/v1/projects/cosm-local/subscriptions/cosm-conversion-results-ingestion:acknowledge",
+					exchange -> {
+						JsonNode root = JSON.readTree(exchange.getRequestBody().readAllBytes());
+						for (JsonNode id : root.path("ackIds")) {
+							ACKNOWLEDGED_IDS.add(id.asString());
+						}
+						sendJson(exchange, 200, "{}");
+					});
+			server.start();
+			return server;
+		}
+		catch (IOException ex) {
+			throw new IllegalStateException("Failed to start fake GCP server", ex);
+		}
+	}
+
+	private static String extractQueryParam(String rawQuery, String key) {
+		if (rawQuery == null) {
+			return "";
+		}
+		for (String part : rawQuery.split("&")) {
+			String[] kv = part.split("=", 2);
+			if (kv.length == 2 && key.equals(kv[0])) {
+				return URLDecoder.decode(kv[1], StandardCharsets.UTF_8);
+			}
+		}
+		return "";
+	}
+
+	private static void sendJson(com.sun.net.httpserver.HttpExchange exchange, int status, String json)
+			throws IOException {
+		byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+		exchange.getResponseHeaders().add("Content-Type", "application/json");
+		exchange.sendResponseHeaders(status, bytes.length);
+		exchange.getResponseBody().write(bytes);
+		exchange.close();
+	}
+
+	private record QueuedResult(String ackId, String messageId, String data) {
+	}
+
+}
