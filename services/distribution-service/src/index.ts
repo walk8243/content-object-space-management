@@ -13,7 +13,7 @@ function logInfo(event: string, details: Record<string, unknown> = {}): void {
   );
 }
 
-function logError(event: string, error: unknown): void {
+function logError(event: string, error: unknown, details: Record<string, unknown> = {}): void {
   console.error(
     JSON.stringify({
       level: "error",
@@ -21,15 +21,16 @@ function logError(event: string, error: unknown): void {
       event,
       timestamp: new Date().toISOString(),
       error: error instanceof Error ? error.message : String(error),
+      ...details,
     }),
   );
 }
 
 let config: ReturnType<typeof loadConfig>;
-let server: ReturnType<typeof startServer>;
+let started: ReturnType<typeof startServer>;
 try {
   config = loadConfig();
-  server = startServer(config);
+  started = startServer(config, { onError: logError });
 } catch (error: unknown) {
   logError("startup_failed", error);
   process.exit(1);
@@ -37,8 +38,10 @@ try {
 
 logInfo("server_started", {
   host: config.host,
-  port: server.port,
+  port: started.server.port,
   mode: "read-only",
+  verifiedBucket: config.verifiedBucket,
+  storageBaseUrl: config.storageBaseUrl,
 });
 
 let shuttingDown = false;
@@ -51,9 +54,12 @@ function registerShutdown(signal: NodeJS.Signals): void {
     shuttingDown = true;
     logInfo("shutdown_started", { signal });
 
-    server
+    started.server
       .stop(false)
-      .then(() => {
+      .then(async () => {
+        if (started.repository) {
+          await started.repository.close();
+        }
         logInfo("shutdown_complete", { signal });
         process.exit(0);
       })
