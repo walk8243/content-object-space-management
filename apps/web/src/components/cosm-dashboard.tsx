@@ -5,19 +5,25 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEv
 import {
   MAX_UPLOAD_SIZE_BYTES,
   buildDistributionMediaPath,
+  buildSpaceSelectOptions,
+  findSpaceById,
   formatBytes,
   hasActiveConversions,
+  isSpaceRegistered,
+  parseSpacesDirectoryResponse,
   validateUploadFile,
   type ApiErrorPayload,
   type ConversionStatus,
   type CosmObjectItem,
   type CosmObjectType,
+  type CosmSpaceItem,
 } from "../lib/cosm-types.ts";
 
 const POLL_INTERVAL_MS = 2000;
 
 interface CosmDashboardProps {
-  readonly spaceId: string;
+  readonly initialDefaultSpaceId: string;
+  readonly initialConfigError?: string | null;
 }
 
 function formatDateTime(iso: string): string {
@@ -80,9 +86,19 @@ function findType(object: CosmObjectItem, typeName: string): CosmObjectType | un
   return object.types.find((type) => type.typeName === typeName);
 }
 
-export function CosmDashboard({ spaceId }: CosmDashboardProps) {
+export function CosmDashboard({
+  initialDefaultSpaceId,
+  initialConfigError = null,
+}: CosmDashboardProps) {
+  const [defaultSpaceId, setDefaultSpaceId] = useState(initialDefaultSpaceId);
+  const [selectedSpaceId, setSelectedSpaceId] = useState(initialDefaultSpaceId);
+  const [spaces, setSpaces] = useState<readonly CosmSpaceItem[]>([]);
+  const [hasLoadedSpaces, setHasLoadedSpaces] = useState(false);
+  const [isSpacesLoading, setIsSpacesLoading] = useState(!initialConfigError);
+  const [spacesError, setSpacesError] = useState<string | null>(null);
+
   const [objects, setObjects] = useState<readonly CosmObjectItem[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(!initialConfigError);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
@@ -96,16 +112,75 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
   const [brokenImages, setBrokenImages] = useState<Readonly<Record<string, boolean>>>({});
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const selectedSpaceIdRef = useRef(initialDefaultSpaceId);
   const isFetchingRef = useRef(false);
   const fetchSeqRef = useRef(0);
   const activeFetchAbortRef = useRef<AbortController | null>(null);
+  const spacesFetchSeqRef = useRef(0);
+  const activeSpacesAbortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
 
-  const objectsApiPath = `/api/spaces/${encodeURIComponent(spaceId)}/objects`;
-  const isPollingActive = hasActiveConversions(objects);
+  const objectsApiPath = `/api/spaces/${encodeURIComponent(selectedSpaceId)}/objects`;
+  const isPollingActive = !initialConfigError && hasActiveConversions(objects);
+
+  const fetchSpaces = useCallback(async () => {
+    activeSpacesAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeSpacesAbortRef.current = controller;
+    const seq = ++spacesFetchSeqRef.current;
+
+    try {
+      const response = await fetch("/api/spaces", {
+        method: "GET",
+        cache: "no-store",
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted || !isMountedRef.current || seq !== spacesFetchSeqRef.current) {
+        return;
+      }
+
+      if (!response.ok) {
+        const message = await extractErrorMessage(response, "Space 一覧の取得に失敗しました");
+        if (!controller.signal.aborted && isMountedRef.current && seq === spacesFetchSeqRef.current) {
+          setSpacesError(message);
+        }
+        return;
+      }
+
+      const raw: unknown = await response.json();
+      const parsed = parseSpacesDirectoryResponse(raw);
+      if (!parsed) {
+        if (!controller.signal.aborted && isMountedRef.current && seq === spacesFetchSeqRef.current) {
+          setSpacesError("Space 一覧の応答形式が不正です。");
+        }
+        return;
+      }
+
+      if (!controller.signal.aborted && isMountedRef.current && seq === spacesFetchSeqRef.current) {
+        setDefaultSpaceId(parsed.defaultSpaceId);
+        setSpaces(parsed.spaces);
+        setHasLoadedSpaces(true);
+        setSpacesError(null);
+      }
+    } catch (error: unknown) {
+      if (controller.signal.aborted || !isMountedRef.current || seq !== spacesFetchSeqRef.current) {
+        return;
+      }
+      const detail = error instanceof Error ? error.message : "通信エラーが発生しました";
+      setSpacesError(`Space 一覧の取得に失敗しました: ${detail}`);
+    } finally {
+      if (seq === spacesFetchSeqRef.current && !controller.signal.aborted && isMountedRef.current) {
+        setIsSpacesLoading(false);
+      }
+    }
+  }, []);
 
   const fetchObjects = useCallback(
     async (force = false) => {
+      if (initialConfigError) {
+        return;
+      }
       if (!force && isFetchingRef.current && !activeFetchAbortRef.current?.signal.aborted) {
         return;
       }
@@ -157,17 +232,121 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
         }
       }
     },
-    [objectsApiPath],
+    [initialConfigError, objectsApiPath],
+  );
+
+  const handleSpaceChange = useCallback(
+    (event: ChangeEvent<HTMLSelectElement>) => {
+      const nextSpaceId = event.target.value;
+      if (isUploading || nextSpaceId === selectedSpaceId) {
+        return;
+      }
+
+      activeFetchAbortRef.current?.abort();
+      isFetchingRef.current = false;
+      fetchSeqRef.current += 1;
+
+      selectedSpaceIdRef.current = nextSpaceId;
+      setSelectedSpaceId(nextSpaceId);
+      setObjects([]);
+      setIsLoading(true);
+      setIsRefreshing(false);
+      setListError(null);
+      setLastUpdatedAt(null);
+      setBrokenImages({});
+      setUploadSuccess(null);
+      setUploadError(null);
+    },
+    [isUploading, selectedSpaceId],
   );
 
   const handleManualRefresh = useCallback(() => {
+    if (initialConfigError) {
+      return;
+    }
     setBrokenImages({});
     setIsRefreshing(true);
+    setIsSpacesLoading(true);
+    void fetchSpaces();
     void fetchObjects(true);
-  }, [fetchObjects]);
+  }, [fetchObjects, fetchSpaces, initialConfigError]);
 
   useEffect(() => {
     isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      activeFetchAbortRef.current?.abort();
+      activeSpacesAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (initialConfigError) {
+      return;
+    }
+    activeSpacesAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeSpacesAbortRef.current = controller;
+    const seq = ++spacesFetchSeqRef.current;
+
+    async function loadInitialSpaces() {
+      try {
+        const response = await fetch("/api/spaces", {
+          method: "GET",
+          cache: "no-store",
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted || !isMountedRef.current || seq !== spacesFetchSeqRef.current) {
+          return;
+        }
+
+        if (!response.ok) {
+          const message = await extractErrorMessage(response, "Space 一覧の取得に失敗しました");
+          if (!controller.signal.aborted && isMountedRef.current && seq === spacesFetchSeqRef.current) {
+            setSpacesError(message);
+          }
+          return;
+        }
+
+        const raw: unknown = await response.json();
+        const parsed = parseSpacesDirectoryResponse(raw);
+        if (!parsed) {
+          if (!controller.signal.aborted && isMountedRef.current && seq === spacesFetchSeqRef.current) {
+            setSpacesError("Space 一覧の応答形式が不正です。");
+          }
+          return;
+        }
+
+        if (!controller.signal.aborted && isMountedRef.current && seq === spacesFetchSeqRef.current) {
+          setDefaultSpaceId(parsed.defaultSpaceId);
+          setSpaces(parsed.spaces);
+          setHasLoadedSpaces(true);
+          setSpacesError(null);
+        }
+      } catch (error: unknown) {
+        if (controller.signal.aborted || !isMountedRef.current || seq !== spacesFetchSeqRef.current) {
+          return;
+        }
+        const detail = error instanceof Error ? error.message : "通信エラーが発生しました";
+        setSpacesError(`Space 一覧の取得に失敗しました: ${detail}`);
+      } finally {
+        if (seq === spacesFetchSeqRef.current && !controller.signal.aborted && isMountedRef.current) {
+          setIsSpacesLoading(false);
+        }
+      }
+    }
+
+    void loadInitialSpaces();
+    return () => {
+      controller.abort();
+    };
+  }, [initialConfigError]);
+
+  useEffect(() => {
+    if (initialConfigError) {
+      return;
+    }
     activeFetchAbortRef.current?.abort();
     const controller = new AbortController();
     activeFetchAbortRef.current = controller;
@@ -211,6 +390,7 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
           isFetchingRef.current = false;
           if (!controller.signal.aborted && isMountedRef.current) {
             setIsLoading(false);
+            setIsRefreshing(false);
           }
         }
       }
@@ -218,10 +398,9 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
 
     void loadInitial();
     return () => {
-      isMountedRef.current = false;
-      activeFetchAbortRef.current?.abort();
+      controller.abort();
     };
-  }, [objectsApiPath]);
+  }, [initialConfigError, objectsApiPath]);
 
   useEffect(() => {
     if (!isPollingActive) {
@@ -279,26 +458,29 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
       return;
     }
 
+    const targetSpaceId = selectedSpaceId;
+    const targetObjectsApiPath = `/api/spaces/${encodeURIComponent(targetSpaceId)}/objects`;
+
     setIsUploading(true);
     try {
       const formData = new FormData();
       formData.append("file", selectedFile);
 
-      const response = await fetch(objectsApiPath, {
+      const response = await fetch(targetObjectsApiPath, {
         method: "POST",
         body: formData,
       });
 
       if (!response.ok) {
         const message = await extractErrorMessage(response, "画像のアップロードに失敗しました");
-        if (isMountedRef.current) {
+        if (isMountedRef.current && selectedSpaceIdRef.current === targetSpaceId) {
           setUploadError(message);
         }
         return;
       }
 
       const created = (await response.json()) as CosmObjectItem;
-      if (!isMountedRef.current) {
+      if (!isMountedRef.current || selectedSpaceIdRef.current !== targetSpaceId) {
         return;
       }
       // Invalidate any stale in-flight poll started before this upload finished.
@@ -317,7 +499,7 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
       setLastUpdatedAt(new Date().toISOString());
       await fetchObjects(true);
     } catch (error: unknown) {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && selectedSpaceIdRef.current === targetSpaceId) {
         const detail = error instanceof Error ? error.message : "通信エラーが発生しました";
         setUploadError(`画像のアップロードに失敗しました: ${detail}`);
       }
@@ -336,17 +518,72 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
     (obj) => findType(obj, "thumbnail_png")?.status === "ready",
   ).length;
   const activeCount = objects.filter((obj) => hasActiveConversions([obj])).length;
+  const spaceOptions = buildSpaceSelectOptions(
+    spaces,
+    selectedSpaceId,
+    defaultSpaceId,
+    hasLoadedSpaces,
+  );
+  const activeSpace = findSpaceById(spaces, selectedSpaceId);
+  const isSelectedDefault = selectedSpaceId.toLowerCase() === defaultSpaceId.toLowerCase();
+  const isSelectedUnregistered =
+    hasLoadedSpaces && !spacesError && !isSpaceRegistered(spaces, selectedSpaceId);
 
   return (
     <div className="space-y-8">
+      {initialConfigError ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-200"
+        >
+          サーバー設定エラー: {initialConfigError}
+        </div>
+      ) : null}
+
       <section
         aria-label="Space サマリー"
         className="grid gap-3 sm:grid-cols-4"
       >
-        <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900 sm:col-span-2">
-          <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">Default Space ID</p>
-          <p className="mt-1 break-all font-mono text-sm font-medium text-zinc-900 dark:text-zinc-100">
-            {spaceId}
+        <div className="space-y-2 rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900 sm:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              htmlFor="space-select"
+              className="text-xs font-medium text-zinc-500 dark:text-zinc-400"
+            >
+              対象 Space
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {isSelectedDefault ? (
+                <span className="rounded-full border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[11px] font-medium text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                  デフォルト
+                </span>
+              ) : null}
+              {isSelectedUnregistered ? (
+                <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
+                  未登録
+                </span>
+              ) : null}
+              {isSpacesLoading && !hasLoadedSpaces ? (
+                <span className="text-[11px] text-zinc-500 dark:text-zinc-400">読み込み中...</span>
+              ) : null}
+            </div>
+          </div>
+          <select
+            id="space-select"
+            value={selectedSpaceId}
+            onChange={handleSpaceChange}
+            disabled={isUploading || Boolean(initialConfigError)}
+            className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+          >
+            {spaceOptions.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <p className="break-all font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+            Space ID: {selectedSpaceId}
+            {activeSpace ? ` / slug: ${activeSpace.slug}` : ""}
           </p>
         </div>
         <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
@@ -365,6 +602,30 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
           </p>
         </div>
       </section>
+
+      {spacesError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-200"
+        >
+          <span>{spacesError}</span>
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            className="rounded-md border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
+          >
+            再試行
+          </button>
+        </div>
+      ) : isSelectedUnregistered ? (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200"
+        >
+          指定された Space ID（<span className="font-mono">{selectedSpaceId}</span>）は Ingestion
+          API の Space 一覧に未登録です。上のセレクタから登録済みの Space へ切り替えてください。
+        </div>
+      ) : null}
 
       <section
         aria-labelledby="upload-heading"
