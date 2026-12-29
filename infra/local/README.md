@@ -173,6 +173,8 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/smoke-test.ps1
 
 インフラ基盤 + 4 サービスを隔離プロジェクト（デフォルト: `cosm-local-e2e-<pid>`、非衝突ポート `25432` / `24443` / `28085` / `28080` / `28081` / `28082` / `23000`）で一括起動し、「画像アップロード → 非同期 `thumbnail_png` 変換 → `ready` 反映 → Read 専用配信検証（`405` 含む）→ 元画像/サムネイル PNG 寸法検証（`640x480` / `320x240`）」までを自動検証します。終了時は成否にかかわらず `--profile app down -v --remove-orphans --rmi local`（`E2E_NO_BUILD=1` 指定時は `--rmi local` 省略）でクリーンアップします。
 
+GitHub Actions CI（[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) の `e2e-smoke` ジョブ）でも、4 サービス（`apps/web`, `services/ingestion-api`, `services/conversion-worker`, `services/distribution-service`）・`infra/local/**`・CI 定義（`.github/workflows/ci.yml`, `.github/actions/**`）の変更を含む PR・`main` への push・手動実行（`workflow_dispatch`）時に、各サービス検証および `infra-local` ジョブの完了（成功またはスキップ）後に段階実行されます。CI 上では `E2E_COMPOSE_PROJECT_NAME=cosm-local-e2e-ci` を固定し、Buildx GitHub Actions キャッシュ（`type=gha,scope=<service>`）から 4 サービスのイメージをロードしたうえで、`E2E_NO_BUILD=1`（`--no-build` 明示）で `sh infra/local/scripts/e2e-smoke-test.sh` を実行します（ドキュメントのみの変更 PR ではスキップされます）。
+
 ### 実行コマンド
 
 Linux / macOS / CI / Git Bash:
@@ -193,7 +195,7 @@ Windows PowerShell 5.1:
 powershell -ExecutionPolicy Bypass -File infra/local/scripts/e2e-smoke-test.ps1
 ```
 
-ビルド済みイメージを再利用して高速実行したい場合は `E2E_NO_BUILD=1` を指定できます。
+ビルド済みイメージを再利用して高速実行したい場合は `E2E_NO_BUILD=1` を指定できます（`docker compose up -d --no-build` を明示適用し、指定した `E2E_COMPOSE_PROJECT_NAME` に対応する事前ビルド済みイメージが存在しない場合は暗黙ビルドを行わず即座に失敗します）。
 
 | 環境変数 | デフォルト値 | 用途 |
 | :--- | :--- | :--- |
@@ -201,7 +203,7 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/e2e-smoke-test.ps1
 | `E2E_POSTGRES_PORT` / `E2E_GCS_PORT` / `E2E_PUBSUB_PORT` | `25432` / `24443` / `28085` | インフラ公開ポート |
 | `E2E_INGESTION_API_PORT` / `E2E_CONVERSION_WORKER_PORT` / `E2E_DISTRIBUTION_SERVICE_PORT` / `E2E_WEB_PORT` | `28080` / `28081` / `28082` / `23000` | 各アプリ公開ポート |
 | `E2E_WAIT_TIMEOUT_SECONDS` | `180` | 起動・ヘルスチェック待機タイムアウト（秒） |
-| `E2E_NO_BUILD` | `0` | `1` 指定時は `--build` を省略 |
+| `E2E_NO_BUILD` | `0` | `1` 指定時は `up -d --no-build` を実行し、終了時の `--rmi local` を省略 |
 
 ## 疎通確認手順
 
