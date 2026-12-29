@@ -121,7 +121,8 @@ export function CosmDashboard({
   const isMountedRef = useRef(true);
 
   const objectsApiPath = `/api/spaces/${encodeURIComponent(selectedSpaceId)}/objects`;
-  const isPollingActive = !initialConfigError && hasActiveConversions(objects);
+  const hasConfigError = Boolean(initialConfigError);
+  const isPollingActive = !hasConfigError && hasActiveConversions(objects);
 
   const fetchSpaces = useCallback(async () => {
     activeSpacesAbortRef.current?.abort();
@@ -238,7 +239,7 @@ export function CosmDashboard({
   const handleSpaceChange = useCallback(
     (event: ChangeEvent<HTMLSelectElement>) => {
       const nextSpaceId = event.target.value;
-      if (isUploading || nextSpaceId === selectedSpaceId) {
+      if (hasConfigError || isUploading || nextSpaceId === selectedSpaceId) {
         return;
       }
 
@@ -257,7 +258,7 @@ export function CosmDashboard({
       setUploadSuccess(null);
       setUploadError(null);
     },
-    [isUploading, selectedSpaceId],
+    [hasConfigError, isUploading, selectedSpaceId],
   );
 
   const handleManualRefresh = useCallback(() => {
@@ -417,6 +418,9 @@ export function CosmDashboard({
   }, [isPollingActive, fetchObjects]);
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
+    if (hasConfigError) {
+      return;
+    }
     setUploadSuccess(null);
     setUploadError(null);
 
@@ -440,7 +444,7 @@ export function CosmDashboard({
 
   async function handleUploadSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isUploading) {
+    if (hasConfigError || isUploading) {
       return;
     }
 
@@ -572,7 +576,7 @@ export function CosmDashboard({
             id="space-select"
             value={selectedSpaceId}
             onChange={handleSpaceChange}
-            disabled={isUploading || Boolean(initialConfigError)}
+            disabled={isUploading || hasConfigError}
             className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
           >
             {spaceOptions.map((option) => (
@@ -612,7 +616,8 @@ export function CosmDashboard({
           <button
             type="button"
             onClick={handleManualRefresh}
-            className="rounded-md border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
+            disabled={isRefreshing || hasConfigError}
+            className="rounded-md border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
           >
             再試行
           </button>
@@ -647,13 +652,13 @@ export function CosmDashboard({
               type="file"
               accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
               onChange={handleFileChange}
-              disabled={isUploading}
+              disabled={isUploading || hasConfigError}
               aria-label="アップロードする画像ファイル"
               className="block w-full cursor-pointer rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm text-zinc-800 file:mr-4 file:cursor-pointer file:rounded-md file:border-0 file:bg-zinc-900 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-white hover:file:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:file:bg-zinc-100 dark:file:text-zinc-900 dark:hover:file:bg-zinc-300"
             />
             <button
               type="submit"
-              disabled={isUploading || !selectedFile}
+              disabled={isUploading || !selectedFile || hasConfigError}
               className="inline-flex shrink-0 items-center justify-center rounded-lg bg-zinc-900 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-300"
             >
               {isUploading ? "アップロード中..." : "アップロード"}
@@ -724,7 +729,7 @@ export function CosmDashboard({
             <button
               type="button"
               onClick={handleManualRefresh}
-              disabled={isRefreshing}
+              disabled={isRefreshing || hasConfigError}
               className="inline-flex items-center justify-center rounded-lg border border-zinc-300 bg-white px-3.5 py-1.5 text-sm font-medium text-zinc-800 transition hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
             >
               {isRefreshing ? "更新中..." : "更新"}
@@ -741,7 +746,8 @@ export function CosmDashboard({
             <button
               type="button"
               onClick={handleManualRefresh}
-              className="rounded-md border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
+              disabled={isRefreshing || hasConfigError}
+              className="rounded-md border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
             >
               再試行
             </button>
@@ -751,6 +757,10 @@ export function CosmDashboard({
         {isLoading ? (
           <div className="rounded-xl border border-zinc-200 bg-white p-10 text-center text-sm text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
             Object 一覧を読み込んでいます...
+          </div>
+        ) : hasConfigError ? (
+          <div className="rounded-xl border border-dashed border-rose-200 bg-white p-10 text-center text-sm text-zinc-500 dark:border-rose-900/60 dark:bg-zinc-900 dark:text-zinc-400">
+            サーバー設定エラーのため Object 一覧を取得できません。環境変数を確認してください。
           </div>
         ) : objects.length === 0 ? (
           <div className="rounded-xl border border-dashed border-zinc-300 bg-white p-10 text-center text-sm text-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400">

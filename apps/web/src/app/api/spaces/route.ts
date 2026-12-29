@@ -62,6 +62,7 @@ export async function handleListSpaces(
   const targetUrl = `${resolved.config.ingestionApiUrl}/api/v1/spaces`;
 
   let upstream: Response;
+  let body: string;
   try {
     upstream = await resolved.fetchImpl(targetUrl, {
       method: "GET",
@@ -71,13 +72,20 @@ export async function handleListSpaces(
       cache: "no-store",
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
+    body = await upstream.text();
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : "Unknown upstream error";
     return jsonError("upstream_unavailable", `Failed to reach Ingestion API: ${detail}`, 502);
   }
 
-  const body = await upstream.text();
   if (!upstream.ok) {
+    if (upstream.status < 400 || upstream.status > 599) {
+      return jsonError(
+        "invalid_upstream_response",
+        `Ingestion API returned unexpected status ${upstream.status}`,
+        502,
+      );
+    }
     return new Response(body, {
       status: upstream.status,
       headers: {

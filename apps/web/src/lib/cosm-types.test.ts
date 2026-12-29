@@ -314,7 +314,7 @@ test("findSpaceById, isSpaceRegistered, and buildSpaceSelectOptions handle regis
 
   const upperId = "00000000-0000-0000-0000-00000000000A";
   assert.deepEqual(
-    buildSpaceSelectOptions(SAMPLE_SPACES, upperId, upperId, true),
+    buildSpaceSelectOptions(SAMPLE_SPACES, ` ${upperId} `, ` ${upperId} `, true),
     [
       {
         id: DEFAULT_SPACE_ID,

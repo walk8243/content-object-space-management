@@ -148,16 +148,17 @@ export function buildSpaceSelectOptions(
   defaultSpaceId: string,
   hasLoadedSpaces: boolean,
 ): SpaceSelectOption[] {
-  const selectedLower = selectedSpaceId.toLowerCase();
-  const defaultLower = defaultSpaceId.toLowerCase();
-  const matchedSelected = findSpaceById(spaces, selectedSpaceId);
+  const normalizedSelectedId = selectedSpaceId.trim();
+  const selectedLower = normalizedSelectedId.toLowerCase();
+  const defaultLower = defaultSpaceId.trim().toLowerCase();
+  const matchedSelected = findSpaceById(spaces, normalizedSelectedId);
 
   const options: SpaceSelectOption[] = spaces.map((space) => {
     const spaceLower = space.id.toLowerCase();
     const isSelectedMatch = spaceLower === selectedLower;
     const isDefault = spaceLower === defaultLower;
     return {
-      id: isSelectedMatch ? selectedSpaceId : space.id,
+      id: isSelectedMatch ? normalizedSelectedId : space.id,
       label: `${space.name} (${space.slug})${isDefault ? " — デフォルト" : ""}`,
       isDefault,
       isRegistered: true,
@@ -167,10 +168,10 @@ export function buildSpaceSelectOptions(
   if (!matchedSelected) {
     const isDefault = selectedLower === defaultLower;
     const label = hasLoadedSpaces
-      ? `${selectedSpaceId}（未登録${isDefault ? "・デフォルト指定" : ""}）`
-      : `${selectedSpaceId}${isDefault ? " — デフォルト" : ""}`;
+      ? `${normalizedSelectedId}（未登録${isDefault ? "・デフォルト指定" : ""}）`
+      : `${normalizedSelectedId}${isDefault ? " — デフォルト" : ""}`;
     options.unshift({
-      id: selectedSpaceId,
+      id: normalizedSelectedId,
       label,
       isDefault,
       isRegistered: false,

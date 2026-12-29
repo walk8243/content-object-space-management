@@ -91,7 +91,31 @@ test("handleListSpaces returns 502 upstream_unavailable when Ingestion API is un
   assert.match(body.message, /connection refused/);
 });
 
-test("handleListSpaces preserves non-2xx status and normalizes non-JSON upstream Content-Type", async () => {
+test("handleListSpaces returns 502 upstream_unavailable when upstream body stream fails mid-read", async () => {
+  const failingStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error("socket hang up"));
+    },
+  });
+
+  const response = await handleListSpaces(new Request("http://localhost:3000/api/spaces"), {
+    config: TEST_CONFIG,
+    fetchImpl: async () =>
+      new Response(failingStream, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  });
+
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  const body = (await response.json()) as { error: string; message: string };
+  assert.equal(body.error, "upstream_unavailable");
+  assert.match(body.message, /socket hang up/);
+});
+
+test("handleListSpaces preserves non-2xx error status and normalizes non-JSON upstream Content-Type, while rejecting unexpected 3xx", async () => {
   const response = await handleListSpaces(new Request("http://localhost:3000/api/spaces"), {
     config: TEST_CONFIG,
     fetchImpl: async () =>
@@ -105,6 +129,17 @@ test("handleListSpaces preserves non-2xx status and normalizes non-JSON upstream
   assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+
+  const unexpected304 = await handleListSpaces(new Request("http://localhost:3000/api/spaces"), {
+    config: TEST_CONFIG,
+    fetchImpl: async () => new Response(null, { status: 304 }),
+  });
+
+  assert.equal(unexpected304.status, 502);
+  assert.equal(unexpected304.headers.get("cache-control"), "no-store");
+  assert.equal(unexpected304.headers.get("x-content-type-options"), "nosniff");
+  const body304 = (await unexpected304.json()) as { error: string };
+  assert.equal(body304.error, "invalid_upstream_response");
 });
 
 test("handleListSpaces returns 502 invalid_upstream_response on invalid JSON, non-array, or invalid Space schema", async () => {
