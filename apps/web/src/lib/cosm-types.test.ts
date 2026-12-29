@@ -52,12 +52,18 @@ test("normalizeServiceUrl falls back on empty input and strips trailing slashes"
   assert.equal(normalizeServiceUrl("http://ingestion-api:8080///", DEFAULT_INGESTION_API_URL, "INGESTION_API_URL"), "http://ingestion-api:8080");
 });
 
-test("normalizeServiceUrl rejects non-HTTP(S) URLs and malformed strings", () => {
+test("normalizeServiceUrl rejects non-HTTP(S) URLs, query/hash fragments, and malformed strings", () => {
   assert.throws(() => normalizeServiceUrl("ftp://example.com", DEFAULT_INGESTION_API_URL, "INGESTION_API_URL"));
   assert.throws(() => normalizeServiceUrl("not-a-url", DEFAULT_INGESTION_API_URL, "INGESTION_API_URL"));
+  assert.throws(() =>
+    normalizeServiceUrl("http://ingestion:8080/?foo=1", DEFAULT_INGESTION_API_URL, "INGESTION_API_URL"),
+  );
+  assert.throws(() =>
+    normalizeServiceUrl("http://ingestion:8080/#frag", DEFAULT_INGESTION_API_URL, "INGESTION_API_URL"),
+  );
 });
 
-test("loadWebServerConfig reads runtime environment variables", () => {
+test("loadWebServerConfig reads runtime environment variables and validates COSM_DEFAULT_SPACE_ID", () => {
   const config = loadWebServerConfig({
     INGESTION_API_URL: "http://ingestion:8080/",
     DISTRIBUTION_SERVICE_URL: "https://dist.example.com/",
@@ -69,6 +75,12 @@ test("loadWebServerConfig reads runtime environment variables", () => {
     distributionServiceUrl: "https://dist.example.com",
     defaultSpaceId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
   });
+
+  assert.throws(() =>
+    loadWebServerConfig({
+      COSM_DEFAULT_SPACE_ID: "not-a-valid-uuid",
+    }),
+  );
 });
 
 test("isValidUuid and isValidTypeName validate identifiers strictly", () => {

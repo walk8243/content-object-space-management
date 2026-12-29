@@ -97,62 +97,82 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isFetchingRef = useRef(false);
+  const fetchSeqRef = useRef(0);
+  const activeFetchAbortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
 
   const objectsApiPath = `/api/spaces/${encodeURIComponent(spaceId)}/objects`;
   const isPollingActive = hasActiveConversions(objects);
 
-  const fetchObjects = useCallback(async () => {
-    if (isFetchingRef.current) {
-      return;
-    }
-    isFetchingRef.current = true;
-
-    try {
-      const response = await fetch(objectsApiPath, {
-        method: "GET",
-        cache: "no-store",
-      });
-
-      if (!response.ok) {
-        const message = await extractErrorMessage(response, "Object 一覧の取得に失敗しました");
-        if (isMountedRef.current) {
-          setListError(message);
-        }
+  const fetchObjects = useCallback(
+    async (force = false) => {
+      if (!force && isFetchingRef.current && !activeFetchAbortRef.current?.signal.aborted) {
         return;
       }
 
-      const data = (await response.json()) as CosmObjectItem[];
-      if (isMountedRef.current) {
-        setObjects(Array.isArray(data) ? data : []);
-        setListError(null);
-        setLastUpdatedAt(new Date().toISOString());
-      }
-    } catch (error: unknown) {
-      const detail = error instanceof Error ? error.message : "通信エラーが発生しました";
-      if (isMountedRef.current) {
+      activeFetchAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeFetchAbortRef.current = controller;
+      isFetchingRef.current = true;
+      const seq = ++fetchSeqRef.current;
+
+      try {
+        const response = await fetch(objectsApiPath, {
+          method: "GET",
+          cache: "no-store",
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted || !isMountedRef.current || seq !== fetchSeqRef.current) {
+          return;
+        }
+
+        if (!response.ok) {
+          const message = await extractErrorMessage(response, "Object 一覧の取得に失敗しました");
+          if (!controller.signal.aborted && isMountedRef.current && seq === fetchSeqRef.current) {
+            setListError(message);
+          }
+          return;
+        }
+
+        const data = (await response.json()) as CosmObjectItem[];
+        if (!controller.signal.aborted && isMountedRef.current && seq === fetchSeqRef.current) {
+          setObjects(Array.isArray(data) ? data : []);
+          setListError(null);
+          setLastUpdatedAt(new Date().toISOString());
+        }
+      } catch (error: unknown) {
+        if (controller.signal.aborted || !isMountedRef.current || seq !== fetchSeqRef.current) {
+          return;
+        }
+        const detail = error instanceof Error ? error.message : "通信エラーが発生しました";
         setListError(`Object 一覧の取得に失敗しました: ${detail}`);
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          isFetchingRef.current = false;
+          if (!controller.signal.aborted && isMountedRef.current) {
+            setIsLoading(false);
+            setIsRefreshing(false);
+          }
+        }
       }
-    } finally {
-      isFetchingRef.current = false;
-      if (isMountedRef.current) {
-        setIsLoading(false);
-        setIsRefreshing(false);
-      }
-    }
-  }, [objectsApiPath]);
+    },
+    [objectsApiPath],
+  );
 
   const handleManualRefresh = useCallback(() => {
-    if (isFetchingRef.current) {
-      return;
-    }
+    setBrokenImages({});
     setIsRefreshing(true);
-    void fetchObjects();
+    void fetchObjects(true);
   }, [fetchObjects]);
 
   useEffect(() => {
-    const controller = new AbortController();
     isMountedRef.current = true;
+    activeFetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeFetchAbortRef.current = controller;
+    isFetchingRef.current = true;
+    const seq = ++fetchSeqRef.current;
 
     async function loadInitial() {
       try {
@@ -162,39 +182,44 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
           signal: controller.signal,
         });
 
+        if (controller.signal.aborted || !isMountedRef.current || seq !== fetchSeqRef.current) {
+          return;
+        }
+
         if (!response.ok) {
           const message = await extractErrorMessage(response, "Object 一覧の取得に失敗しました");
-          if (!controller.signal.aborted && isMountedRef.current) {
+          if (!controller.signal.aborted && isMountedRef.current && seq === fetchSeqRef.current) {
             setListError(message);
           }
           return;
         }
 
         const data = (await response.json()) as CosmObjectItem[];
-        if (!controller.signal.aborted && isMountedRef.current) {
+        if (!controller.signal.aborted && isMountedRef.current && seq === fetchSeqRef.current) {
           setObjects(Array.isArray(data) ? data : []);
           setListError(null);
           setLastUpdatedAt(new Date().toISOString());
         }
       } catch (error: unknown) {
-        if (controller.signal.aborted) {
+        if (controller.signal.aborted || !isMountedRef.current || seq !== fetchSeqRef.current) {
           return;
         }
         const detail = error instanceof Error ? error.message : "通信エラーが発生しました";
-        if (isMountedRef.current) {
-          setListError(`Object 一覧の取得に失敗しました: ${detail}`);
-        }
+        setListError(`Object 一覧の取得に失敗しました: ${detail}`);
       } finally {
-        if (!controller.signal.aborted && isMountedRef.current) {
-          setIsLoading(false);
+        if (seq === fetchSeqRef.current) {
+          isFetchingRef.current = false;
+          if (!controller.signal.aborted && isMountedRef.current) {
+            setIsLoading(false);
+          }
         }
       }
     }
 
     void loadInitial();
     return () => {
-      controller.abort();
       isMountedRef.current = false;
+      activeFetchAbortRef.current?.abort();
     };
   }, [objectsApiPath]);
 
@@ -204,7 +229,7 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
     }
 
     const timerId = window.setInterval(() => {
-      void fetchObjects();
+      void fetchObjects(false);
     }, POLL_INTERVAL_MS);
 
     return () => {
@@ -266,11 +291,20 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
 
       if (!response.ok) {
         const message = await extractErrorMessage(response, "画像のアップロードに失敗しました");
-        setUploadError(message);
+        if (isMountedRef.current) {
+          setUploadError(message);
+        }
         return;
       }
 
       const created = (await response.json()) as CosmObjectItem;
+      if (!isMountedRef.current) {
+        return;
+      }
+      // Invalidate any stale in-flight poll started before this upload finished.
+      activeFetchAbortRef.current?.abort();
+      fetchSeqRef.current += 1;
+
       setUploadSuccess(`「${created.name}」をアップロードしました。サムネイル変換を開始します。`);
       setSelectedFile(null);
       setFileError(null);
@@ -281,12 +315,16 @@ export function CosmDashboard({ spaceId }: CosmDashboardProps) {
       setObjects((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
       setListError(null);
       setLastUpdatedAt(new Date().toISOString());
-      await fetchObjects();
+      await fetchObjects(true);
     } catch (error: unknown) {
-      const detail = error instanceof Error ? error.message : "通信エラーが発生しました";
-      setUploadError(`画像のアップロードに失敗しました: ${detail}`);
+      if (isMountedRef.current) {
+        const detail = error instanceof Error ? error.message : "通信エラーが発生しました";
+        setUploadError(`画像のアップロードに失敗しました: ${detail}`);
+      }
     } finally {
-      setIsUploading(false);
+      if (isMountedRef.current) {
+        setIsUploading(false);
+      }
     }
   }
 

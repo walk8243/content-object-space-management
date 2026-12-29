@@ -123,7 +123,44 @@ test("handleProxyMedia returns 502 when Distribution Service is unreachable", as
   );
 
   assert.equal(response.status, 502);
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
   const body = (await response.json()) as { error: string; message: string };
   assert.equal(body.error, "upstream_unavailable");
   assert.match(body.message, /socket hang up/);
+});
+
+test("handleProxyMedia handles 304 Not Modified without body and normalizes unsafe 200 Content-Type", async () => {
+  const notModified = await handleProxyMedia(
+    new Request(`http://localhost:3000/api/media/${DEFAULT_SPACE_ID}/${OBJECT_ID}/thumbnail_png`, {
+      headers: { "if-none-match": '"job-123"' },
+    }),
+    { spaceId: DEFAULT_SPACE_ID, objectId: OBJECT_ID, typeName: "thumbnail_png" },
+    {
+      config: TEST_CONFIG,
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 304,
+          headers: { ETag: '"job-123"' },
+        }),
+    },
+  );
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.headers.get("etag"), '"job-123"');
+  assert.equal(await notModified.text(), "");
+
+  const unsafeMime = await handleProxyMedia(
+    new Request(`http://localhost:3000/api/media/${DEFAULT_SPACE_ID}/${OBJECT_ID}/thumbnail_png`),
+    { spaceId: DEFAULT_SPACE_ID, objectId: OBJECT_ID, typeName: "thumbnail_png" },
+    {
+      config: TEST_CONFIG,
+      fetchImpl: async () =>
+        new Response("<script>alert(1)</script>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        }),
+    },
+  );
+  assert.equal(unsafeMime.status, 200);
+  assert.equal(unsafeMime.headers.get("content-type"), "application/octet-stream");
+  assert.equal(unsafeMime.headers.get("x-content-type-options"), "nosniff");
 });

@@ -1,3 +1,5 @@
+import { isValidUuid } from "./cosm-types.ts";
+
 export const DEFAULT_SPACE_ID = "00000000-0000-0000-0000-000000000001";
 export const DEFAULT_INGESTION_API_URL = "http://localhost:8080";
 export const DEFAULT_DISTRIBUTION_SERVICE_URL = "http://localhost:8082";
@@ -22,6 +24,9 @@ export function normalizeServiceUrl(raw: string | undefined, fallback: string, e
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`${envName} must use http or https protocol: "${value}"`);
   }
+  if (parsed.search.length > 0 || parsed.hash.length > 0) {
+    throw new Error(`${envName} must not contain query parameters or hash fragments: "${value}"`);
+  }
 
   return parsed.toString().replace(/\/+$/, "");
 }
@@ -41,6 +46,9 @@ export function loadWebServerConfig(
   );
   const rawSpaceId = (env.COSM_DEFAULT_SPACE_ID ?? "").trim();
   const defaultSpaceId = rawSpaceId.length > 0 ? rawSpaceId : DEFAULT_SPACE_ID;
+  if (!isValidUuid(defaultSpaceId)) {
+    throw new Error(`COSM_DEFAULT_SPACE_ID must be a valid UUID: "${defaultSpaceId}"`);
+  }
 
   return {
     ingestionApiUrl,

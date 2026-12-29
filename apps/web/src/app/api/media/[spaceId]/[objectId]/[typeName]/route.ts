@@ -10,6 +10,15 @@ const FORWARDED_RESPONSE_HEADERS = [
   "cache-control",
   "x-content-type-options",
 ] as const;
+const SAFE_MEDIA_CONTENT_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "video/mp4",
+  "video/mp2t",
+  "application/vnd.apple.mpegurl",
+  "application/octet-stream",
+]);
 
 export interface MediaRouteParams {
   readonly spaceId: string;
@@ -36,6 +45,7 @@ function jsonError(error: string, message: string, status: number, method: strin
       headers: {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
       },
     },
   );
@@ -77,7 +87,7 @@ export async function handleProxyMedia(
 
   const requestHeaders = new Headers();
   const ifNoneMatch = request.headers.get("if-none-match");
-  if (ifNoneMatch) {
+  if (ifNoneMatch && ifNoneMatch.length <= 1024 && !/[\r\n]/.test(ifNoneMatch)) {
     requestHeaders.set("if-none-match", ifNoneMatch);
   }
 
@@ -101,6 +111,13 @@ export async function handleProxyMedia(
       responseHeaders.set(headerName, value);
     }
   }
+  if (upstream.ok) {
+    const rawContentType = responseHeaders.get("content-type") ?? "";
+    const essence = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!SAFE_MEDIA_CONTENT_TYPES.has(essence)) {
+      responseHeaders.set("content-type", "application/octet-stream");
+    }
+  }
   if (!responseHeaders.has("cache-control")) {
     responseHeaders.set("cache-control", upstream.ok ? "no-cache" : "no-store");
   }
@@ -109,6 +126,9 @@ export async function handleProxyMedia(
   }
 
   const shouldOmitBody = method === "HEAD" || upstream.status === 204 || upstream.status === 304;
+  if (shouldOmitBody && upstream.body) {
+    await upstream.body.cancel();
+  }
   return new Response(shouldOmitBody ? null : upstream.body, {
     status: upstream.status,
     headers: responseHeaders,

@@ -168,6 +168,26 @@ test("handleUploadObject passes through 415 response from Ingestion API", async 
   );
 
   assert.equal(response.status, 415);
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
   const body = (await response.json()) as { error: string };
   assert.equal(body.error, "unsupported_media_type");
+});
+
+test("handleListObjects normalizes unexpected non-JSON upstream Content-Type to prevent HTML reflection", async () => {
+  const response = await handleListObjects(
+    new Request(`http://localhost:3000/api/spaces/${DEFAULT_SPACE_ID}/objects`),
+    DEFAULT_SPACE_ID,
+    {
+      config: TEST_CONFIG,
+      fetchImpl: async () =>
+        new Response("<html><body>Bad Gateway</body></html>", {
+          status: 502,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+    },
+  );
+
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
 });

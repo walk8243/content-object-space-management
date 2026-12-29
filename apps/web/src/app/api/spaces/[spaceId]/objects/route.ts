@@ -20,6 +20,7 @@ function jsonError(error: string, message: string, status: number): Response {
       status,
       headers: {
         "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
       },
     },
   );
@@ -35,12 +36,22 @@ function resolveDependencies(deps?: ObjectsRouteDependencies): {
   };
 }
 
+function resolveSafeJsonContentType(upstreamContentType: string | null): string {
+  const raw = upstreamContentType?.trim() ?? "";
+  const essence = raw.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (essence === "application/json" || essence.endsWith("+json")) {
+    return raw;
+  }
+  return "application/json; charset=utf-8";
+}
+
 function buildUpstreamJsonResponse(body: string, status: number, upstreamContentType: string | null): Response {
   return new Response(body, {
     status,
     headers: {
-      "Content-Type": upstreamContentType?.trim() || "application/json; charset=utf-8",
+      "Content-Type": resolveSafeJsonContentType(upstreamContentType),
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
