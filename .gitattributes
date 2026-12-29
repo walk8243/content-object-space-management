@@ -1,0 +1,23 @@
+# Default: normalize all text files to LF across platforms
+* text=auto eol=lf
+
+# Shell scripts and Unix wrappers (LF required)
+*.sh text eol=lf
+gradlew text eol=lf
+
+# PowerShell scripts (UTF-8 / LF unified across platforms)
+*.ps1 text eol=lf
+
+# Windows batch scripts (CRLF required by cmd.exe)
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets (prevent EOL conversion and diff corruption)
+*.jar binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
