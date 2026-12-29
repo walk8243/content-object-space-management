@@ -9,7 +9,7 @@ use crate::protocol::{
 };
 use crate::pubsub::{PubSubClient, ReceivedPubSubMessage};
 use crate::storage::StorageClient;
-use crate::thumbnail::generate_thumbnail_png;
+use crate::thumbnail::{MAX_ALLOWED_LONG_EDGE, generate_thumbnail_png};
 
 pub const MAX_BACKOFF_MS: u64 = 30_000;
 const INITIAL_BACKOFF_MS: u64 = 1_000;
@@ -18,6 +18,7 @@ const MAX_PULL_MESSAGES: u32 = 1;
 pub struct ConversionWorker<S, P> {
     storage: S,
     pubsub: P,
+    verified_bucket: String,
     jobs_subscription: String,
     results_topic: String,
     poll_interval: Duration,
@@ -32,6 +33,7 @@ where
         Self {
             storage,
             pubsub,
+            verified_bucket: config.verified_bucket.clone(),
             jobs_subscription: config.jobs_subscription.clone(),
             results_topic: config.results_topic.clone(),
             poll_interval: Duration::from_millis(config.poll_interval_ms),
@@ -43,6 +45,7 @@ where
         tracing::info!(
             subscription = %self.jobs_subscription,
             results_topic = %self.results_topic,
+            verified_bucket = %self.verified_bucket,
             "conversion worker loop started"
         );
 
@@ -51,11 +54,17 @@ where
                 break;
             }
 
-            let messages = match self
-                .pubsub
-                .pull(&self.jobs_subscription, MAX_PULL_MESSAGES)
-                .await
-            {
+            let pull_result = tokio::select! {
+                res = self.pubsub.pull(&self.jobs_subscription, MAX_PULL_MESSAGES) => res,
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let messages = match pull_result {
                 Ok(messages) => {
                     if consecutive_failures > 0 {
                         tracing::info!(
@@ -161,7 +170,7 @@ where
             return self.ack_one(&message.ack_id).await;
         }
 
-        let max_long_edge = match validate_job(&job) {
+        let max_long_edge = match validate_job(&job, &self.verified_bucket) {
             Ok(edge) => edge,
             Err(reason) => {
                 tracing::warn!(job_id = %job.job_id, reason = %reason, "invalid conversion job");
@@ -327,9 +336,17 @@ where
     }
 }
 
-fn validate_job(job: &ConversionJobMessage) -> Result<u32, String> {
+fn validate_job(job: &ConversionJobMessage, verified_bucket: &str) -> Result<u32, String> {
     if job.target_type != TARGET_TYPE_THUMBNAIL_PNG {
         return Err(format!("unsupported targetType '{}'", job.target_type));
+    }
+    if !is_clean_single_segment(&job.space_id)
+        || !is_clean_single_segment(&job.object_id)
+        || !is_clean_single_segment(&job.job_id)
+    {
+        return Err(
+            "spaceId, objectId, and jobId must be valid single-segment identifiers".to_owned(),
+        );
     }
     if job.source_bucket.trim().is_empty()
         || job.source_object_key.trim().is_empty()
@@ -338,28 +355,74 @@ fn validate_job(job: &ConversionJobMessage) -> Result<u32, String> {
     {
         return Err("source/target bucket and object keys must not be empty".to_owned());
     }
-    if job.target_object_key.starts_with('/') || job.target_object_key.contains("..") {
+    if job.source_bucket != verified_bucket || job.target_bucket != verified_bucket {
+        return Err(format!(
+            "sourceBucket and targetBucket must match verified bucket '{verified_bucket}'"
+        ));
+    }
+    if !has_clean_relative_segments(&job.source_object_key) {
+        return Err("sourceObjectKey contains disallowed path segments".to_owned());
+    }
+    let expected_source_prefix = format!("{}/{}/", job.space_id, job.object_id);
+    if !job.source_object_key.starts_with(&expected_source_prefix) {
+        return Err(format!(
+            "sourceObjectKey must start with object prefix '{expected_source_prefix}'"
+        ));
+    }
+    if !has_clean_relative_segments(&job.target_object_key) || job.target_object_key.contains("..")
+    {
         return Err("targetObjectKey contains disallowed path segments".to_owned());
     }
     let expected_prefix = format!(
         "{}/{}/{}/{}/",
         job.space_id, job.object_id, TARGET_TYPE_THUMBNAIL_PNG, job.job_id
     );
-    if !job.target_object_key.starts_with(&expected_prefix) {
+    let Some(target_filename) = job.target_object_key.strip_prefix(&expected_prefix) else {
         return Err(format!(
             "targetObjectKey must start with immutable prefix '{expected_prefix}'"
         ));
+    };
+    if !is_clean_single_segment(target_filename) {
+        return Err(
+            "targetObjectKey must end with a single non-empty filename after immutable prefix"
+                .to_owned(),
+        );
     }
 
-    match &job.params {
+    let max_long_edge = match &job.params {
         Some(params) => {
             if !params.format.eq_ignore_ascii_case(THUMBNAIL_FORMAT_PNG) {
                 return Err(format!("unsupported output format '{}'", params.format));
             }
-            Ok(params.max_long_edge)
+            params.max_long_edge
         }
-        None => Ok(DEFAULT_MAX_LONG_EDGE),
+        None => DEFAULT_MAX_LONG_EDGE,
+    };
+    if max_long_edge == 0 || max_long_edge > MAX_ALLOWED_LONG_EDGE {
+        return Err(format!(
+            "maxLongEdge must be between 1 and {MAX_ALLOWED_LONG_EDGE}, got {max_long_edge}"
+        ));
     }
+    Ok(max_long_edge)
+}
+
+fn is_clean_single_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value == value.trim()
+        && value != "."
+        && value != ".."
+        && !value
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control())
+}
+
+fn has_clean_relative_segments(key: &str) -> bool {
+    !key.is_empty()
+        && key == key.trim()
+        && !key.chars().any(|c| c == '\\' || c.is_control())
+        && !key
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 fn compute_backoff_duration(consecutive_failures: u32) -> Duration {
@@ -369,6 +432,9 @@ fn compute_backoff_duration(consecutive_failures: u32) -> Duration {
 }
 
 async fn wait_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown.borrow() {
+        return true;
+    }
     tokio::select! {
         () = tokio::time::sleep(duration) => false,
         changed = shutdown.changed() => {
@@ -388,7 +454,7 @@ mod tests {
     use serde::Serialize;
     use tokio::sync::watch;
 
-    use super::{ConversionWorker, compute_backoff_duration};
+    use super::{ConversionWorker, compute_backoff_duration, validate_job};
     use crate::protocol::{
         ConversionJobMessage, ConversionParams, ConversionResultMessage, TARGET_TYPE_THUMBNAIL_PNG,
     };
@@ -518,10 +584,59 @@ mod tests {
         ConversionWorker {
             storage,
             pubsub,
+            verified_bucket: "cosm-verified-local".to_owned(),
             jobs_subscription: "cosm-conversion-jobs-worker".to_owned(),
             results_topic: "cosm-conversion-results".to_owned(),
             poll_interval: Duration::from_millis(50),
         }
+    }
+
+    #[test]
+    fn validate_job_enforces_verified_bucket_immutable_paths_and_param_bounds() {
+        let valid = sample_job("job-1", TARGET_TYPE_THUMBNAIL_PNG);
+        assert_eq!(validate_job(&valid, "cosm-verified-local"), Ok(320));
+
+        // Trailing slash / empty filename must fail
+        let mut trailing_slash = valid.clone();
+        trailing_slash.target_object_key = "space-1/obj-1/thumbnail_png/job-1/".to_owned();
+        assert!(validate_job(&trailing_slash, "cosm-verified-local").is_err());
+
+        // Leading slash must fail
+        let mut leading_slash = valid.clone();
+        leading_slash.target_object_key =
+            "/space-1/obj-1/thumbnail_png/job-1/thumbnail.png".to_owned();
+        assert!(validate_job(&leading_slash, "cosm-verified-local").is_err());
+
+        // Extra subdirectory after immutable prefix must fail
+        let mut nested = valid.clone();
+        nested.target_object_key = "space-1/obj-1/thumbnail_png/job-1/sub/thumbnail.png".to_owned();
+        assert!(validate_job(&nested, "cosm-verified-local").is_err());
+
+        // Path traversal (..) in target or source must fail
+        let mut traversal = valid.clone();
+        traversal.target_object_key = "space-1/obj-1/thumbnail_png/job-1/..".to_owned();
+        assert!(validate_job(&traversal, "cosm-verified-local").is_err());
+
+        let mut cross_space_source = valid.clone();
+        cross_space_source.source_object_key = "space-2/obj-1/original/orig-1/photo.png".to_owned();
+        assert!(validate_job(&cross_space_source, "cosm-verified-local").is_err());
+
+        // Quarantine or non-verified bucket must fail
+        let mut quarantine_source = valid.clone();
+        quarantine_source.source_bucket = "cosm-quarantine-local".to_owned();
+        assert!(validate_job(&quarantine_source, "cosm-verified-local").is_err());
+
+        let mut other_target_bucket = valid.clone();
+        other_target_bucket.target_bucket = "untrusted-bucket".to_owned();
+        assert!(validate_job(&other_target_bucket, "cosm-verified-local").is_err());
+
+        // Invalid maxLongEdge fails fast before storage download
+        let mut zero_edge = valid;
+        zero_edge.params = Some(ConversionParams {
+            max_long_edge: 0,
+            format: "png".to_owned(),
+        });
+        assert!(validate_job(&zero_edge, "cosm-verified-local").is_err());
     }
 
     #[tokio::test]

@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use reqwest::{Client, StatusCode};
 
+pub const MAX_SOURCE_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {
     NotFound(String),
@@ -72,7 +74,10 @@ impl GcsHttpStorageClient {
         };
         if status == StatusCode::NOT_FOUND {
             StorageError::NotFound(detail)
-        } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        } else if status == StatusCode::REQUEST_TIMEOUT
+            || status == StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+        {
             StorageError::Transient(detail)
         } else {
             StorageError::InvalidRequest(detail)
@@ -93,7 +98,7 @@ impl StorageClient for GcsHttpStorageClient {
             self.base_url
         );
 
-        let response = self
+        let mut response = self
             .http
             .get(&url)
             .send()
@@ -106,11 +111,34 @@ impl StorageClient for GcsHttpStorageClient {
             return Err(Self::classify_http_status(status, body));
         }
 
-        response
-            .bytes()
+        if let Some(len) = response.content_length()
+            && len > MAX_SOURCE_OBJECT_BYTES as u64
+        {
+            return Err(StorageError::InvalidRequest(format!(
+                "source object size {len} bytes exceeds maximum allowed {MAX_SOURCE_OBJECT_BYTES} bytes"
+            )));
+        }
+
+        let initial_cap = response
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(0)
+            .min(1024 * 1024);
+        let mut buf = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map(|b| b.to_vec())
-            .map_err(|err| StorageError::Transient(err.to_string()))
+            .map_err(|err| StorageError::Transient(err.to_string()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_SOURCE_OBJECT_BYTES {
+                return Err(StorageError::InvalidRequest(format!(
+                    "source object exceeds maximum allowed {MAX_SOURCE_OBJECT_BYTES} bytes"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        Ok(buf)
     }
 
     async fn upload_object(
@@ -235,6 +263,21 @@ mod tests {
             .download_object("cosm-verified-local", "missing/file.png")
             .await;
         assert!(matches!(missing, Err(StorageError::NotFound(_))));
+
+        assert!(matches!(
+            GcsHttpStorageClient::classify_http_status(
+                StatusCode::REQUEST_TIMEOUT,
+                "timeout".to_owned()
+            ),
+            StorageError::Transient(_)
+        ));
+        assert!(matches!(
+            GcsHttpStorageClient::classify_http_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate limit".to_owned()
+            ),
+            StorageError::Transient(_)
+        ));
 
         server.abort();
     }

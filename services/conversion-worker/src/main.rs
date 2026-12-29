@@ -26,6 +26,7 @@ async fn main() -> ExitCode {
         version = env!("CARGO_PKG_VERSION"),
         %addr,
         gcp_project_id = %config.gcp_project_id,
+        verified_bucket = %config.verified_bucket,
         storage_base_url = %config.storage_base_url,
         pubsub_base_url = %config.pubsub_base_url,
         jobs_subscription = %config.jobs_subscription,

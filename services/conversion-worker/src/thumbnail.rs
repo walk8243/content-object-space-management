@@ -3,7 +3,8 @@ use std::fmt;
 use std::io::Cursor;
 
 use image::imageops::FilterType;
-use image::{ImageFormat, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 pub const DEFAULT_MAX_LONG_EDGE: u32 = 320;
 pub const MAX_ALLOWED_LONG_EDGE: u32 = 4096;
@@ -80,9 +81,13 @@ pub fn generate_thumbnail_png(
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     reader.limits(limits);
 
-    let decoded = reader
-        .decode()
+    let mut decoder = reader
+        .into_decoder()
         .map_err(|err| ThumbnailError::DecodeFailed(err.to_string()))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut decoded = DynamicImage::from_decoder(decoder)
+        .map_err(|err| ThumbnailError::DecodeFailed(err.to_string()))?;
+    decoded.apply_orientation(orientation);
 
     let (orig_w, orig_h) = (decoded.width(), decoded.height());
     let output = if orig_w > max_long_edge || orig_h > max_long_edge {
@@ -183,5 +188,62 @@ mod tests {
             generate_thumbnail_png(&corrupt_png, DEFAULT_MAX_LONG_EDGE),
             Err(ThumbnailError::DecodeFailed(_))
         ));
+
+        // 20,000 x 20,000 PNG IHDR exceeds MAX_IMAGE_DIMENSION (16,384) and must be rejected by Limits.
+        let oversized_png = png_header_only(20_000, 20_000);
+        assert!(matches!(
+            generate_thumbnail_png(&oversized_png, DEFAULT_MAX_LONG_EDGE),
+            Err(ThumbnailError::DecodeFailed(_))
+        ));
+    }
+
+    #[test]
+    fn applies_jpeg_exif_orientation_before_resizing() {
+        let raw_jpeg = encode_rgb(400, 200, ImageFormat::Jpeg);
+        let oriented_jpeg = inject_jpeg_exif_orientation(&raw_jpeg, 6); // 6 = Rotate 90 CW
+        let thumb = generate_thumbnail_png(&oriented_jpeg, DEFAULT_MAX_LONG_EDGE)
+            .expect("EXIF-oriented JPEG should decode and resize");
+        assert_eq!((thumb.width, thumb.height), (160, 320));
+    }
+
+    fn png_header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        let mut chunk = Vec::from(&b"IHDR"[..]);
+        chunk.extend_from_slice(&width.to_be_bytes());
+        chunk.extend_from_slice(&height.to_be_bytes());
+        chunk.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let crc = crc32(&chunk);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn inject_jpeg_exif_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        // Minimal little-endian TIFF header + 1 IFD entry (Tag 0x0112 = Orientation, Type 3 = SHORT, Count = 1)
+        let mut payload = Vec::from(&b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0"[..]);
+        payload.extend_from_slice(&orientation.to_le_bytes());
+        payload.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // padding + next IFD offset = 0
+        let seg_len = (payload.len() + 2) as u16;
+
+        let mut out = Vec::with_capacity(jpeg.len() + payload.len() + 4);
+        out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&jpeg[2..]);
+        out
     }
 }
