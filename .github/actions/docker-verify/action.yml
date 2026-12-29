@@ -21,6 +21,10 @@ inputs:
     description: Maximum seconds to wait for container health check
     required: false
     default: "30"
+  docker-args:
+    description: Optional extra arguments passed to docker run (space-separated)
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -46,6 +50,7 @@ runs:
         HEALTH_PATH: ${{ inputs.health-path }}
         EXPECTED_BODY: ${{ inputs.expected-body }}
         TIMEOUT_SECONDS: ${{ inputs.timeout-seconds }}
+        DOCKER_ARGS: ${{ inputs.docker-args }}
       run: |
         set -euo pipefail
 
@@ -70,8 +75,13 @@ runs:
         }
         trap cleanup EXIT
 
+        EXTRA_ARGS=()
+        if [[ -n "$DOCKER_ARGS" ]]; then
+          read -r -a EXTRA_ARGS <<< "$DOCKER_ARGS"
+        fi
+
         echo "Starting container ${CONTAINER_NAME} from ${IMAGE_TAG} (port ${SERVICE_PORT})..."
-        docker run -d --name "$CONTAINER_NAME" -p "127.0.0.1:${SERVICE_PORT}:${SERVICE_PORT}" "$IMAGE_TAG" >/dev/null
+        docker run -d --name "$CONTAINER_NAME" -p "127.0.0.1:${SERVICE_PORT}:${SERVICE_PORT}" "${EXTRA_ARGS[@]}" "$IMAGE_TAG" >/dev/null
 
         URL="http://127.0.0.1:${SERVICE_PORT}${HEALTH_PATH}"
         BODY=""

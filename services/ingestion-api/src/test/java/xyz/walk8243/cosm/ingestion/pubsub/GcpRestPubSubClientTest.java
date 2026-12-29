@@ -1,0 +1,113 @@
+package xyz.walk8243.cosm.ingestion.pubsub;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
+import xyz.walk8243.cosm.ingestion.config.CosmProperties;
+
+class GcpRestPubSubClientTest {
+
+	private final ObjectMapper objectMapper = JsonMapper.builder().build();
+
+	@Test
+	void publishesPullsAndAcknowledgesMessagesViaRestApi() throws IOException {
+		AtomicReference<String> publishBody = new AtomicReference<>();
+		AtomicReference<String> pullBody = new AtomicReference<>();
+		AtomicReference<String> ackBody = new AtomicReference<>();
+
+		String encodedResult = Base64.getEncoder()
+				.encodeToString("{\"status\":\"ready\"}".getBytes(StandardCharsets.UTF_8));
+
+		HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		server.createContext("/v1/projects/cosm-local/topics/cosm-conversion-jobs:publish", exchange -> {
+			publishBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+			byte[] resp = "{\"messageIds\":[\"1\"]}".getBytes(StandardCharsets.UTF_8);
+			exchange.getResponseHeaders().add("Content-Type", "application/json");
+			exchange.sendResponseHeaders(200, resp.length);
+			exchange.getResponseBody().write(resp);
+			exchange.close();
+		});
+		server.createContext("/v1/projects/cosm-local/subscriptions/cosm-conversion-results-ingestion:pull", exchange -> {
+			pullBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+			String json = "{\"receivedMessages\":[{\"ackId\":\"ack-1\",\"message\":{\"messageId\":\"m-1\",\"data\":\""
+					+ encodedResult + "\"}}]}";
+			byte[] resp = json.getBytes(StandardCharsets.UTF_8);
+			exchange.getResponseHeaders().add("Content-Type", "application/json");
+			exchange.sendResponseHeaders(200, resp.length);
+			exchange.getResponseBody().write(resp);
+			exchange.close();
+		});
+		server.createContext("/v1/projects/cosm-local/subscriptions/cosm-conversion-results-ingestion:acknowledge",
+				exchange -> {
+					ackBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+					byte[] resp = "{}".getBytes(StandardCharsets.UTF_8);
+					exchange.getResponseHeaders().add("Content-Type", "application/json");
+					exchange.sendResponseHeaders(200, resp.length);
+					exchange.getResponseBody().write(resp);
+					exchange.close();
+				});
+		server.start();
+
+		try {
+			int port = server.getAddress().getPort();
+			CosmProperties properties = new CosmProperties(
+					"cosm-local",
+					new CosmProperties.StorageProperties("http://127.0.0.1:1", "cosm-verified-local"),
+					new CosmProperties.UploadProperties(1024),
+					new CosmProperties.PubSubProperties("127.0.0.1:" + port, "cosm-conversion-jobs",
+							"cosm-conversion-results-ingestion",
+							new CosmProperties.ResultsPollerProperties(false, 1000, 10)),
+					new CosmProperties.CorsProperties("http://localhost:3000")
+			);
+			GcpRestPubSubClient client = new GcpRestPubSubClient(properties, objectMapper);
+
+			ConversionJobMessage job = new ConversionJobMessage(
+					UUID.randomUUID(),
+					UUID.randomUUID(),
+					UUID.randomUUID(),
+					"thumbnail_png",
+					"cosm-verified-local",
+					"s/o/original/j/photo.png",
+					"image/png",
+					"cosm-verified-local",
+					"s/o/thumbnail_png/j2/thumbnail.png",
+					new ConversionJobMessage.ConversionParams(320, "png"),
+					Instant.parse("2026-12-29T00:00:00Z")
+			);
+
+			client.publishJson("cosm-conversion-jobs", job);
+			JsonNode pubRoot = objectMapper.readTree(publishBody.get());
+			String base64 = pubRoot.path("messages").get(0).path("data").asString();
+			String decodedJob = new String(Base64.getDecoder().decode(base64), StandardCharsets.UTF_8);
+			assertTrue(decodedJob.contains("\"targetType\":\"thumbnail_png\""));
+			assertTrue(decodedJob.contains("\"maxLongEdge\":320"));
+
+			List<PubSubClient.ReceivedPubSubMessage> pulled = client.pull("cosm-conversion-results-ingestion", 5);
+			JsonNode pullRoot = objectMapper.readTree(pullBody.get());
+			assertEquals(true, pullRoot.path("returnImmediately").asBoolean());
+			assertEquals(1, pulled.size());
+			assertEquals("ack-1", pulled.get(0).ackId());
+			assertEquals("{\"status\":\"ready\"}", pulled.get(0).data());
+
+			client.acknowledge("cosm-conversion-results-ingestion", List.of("ack-1"));
+			assertTrue(ackBody.get().contains("\"ack-1\""));
+		}
+		finally {
+			server.stop(0);
+		}
+	}
+
+}
