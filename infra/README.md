@@ -12,10 +12,9 @@ infra/
 
 ### `infra/local/`
 - Docker Compose を用いたローカル開発環境（利用手順は [local/README.md](./local/README.md) を参照）
-  - Cloud SQL (PostgreSQL) 相当の PostgreSQL コンテナ
-  - Cloud Storage (GCS) エミュレータ（`fake-gcs-server`）
-  - Cloud Pub/Sub エミュレータ
-- 初期バケット（Quarantine / Verified）および Cloud Pub/Sub の Topic / Subscription をべき等に自動作成する初期化スクリプト
+  - デフォルト起動: Cloud SQL (PostgreSQL) 相当の PostgreSQL コンテナ、Cloud Storage (GCS) エミュレータ（`fake-gcs-server`）、Cloud Pub/Sub エミュレータ、および初期バケット（Quarantine / Verified）・Topic / Subscription をべき等に自動作成する初期化スクリプト
+  - `--profile app` 起動: 上記インフラに加えて 4 アプリケーション（`ingestion-api` / `conversion-worker` / `distribution-service` / `web`）を一括ビルド・依存順起動
+  - インフラ単体スモークテスト（`smoke-test.sh` / `.ps1`）および最小 E2E 自動スモークテスト（`e2e-smoke-test.sh` / `.ps1`）
 
 ### `infra/k8s/`（Phase 3 `phase:3-scale` で整備予定）
 - Google Kubernetes Engine (GKE) 向けのマニフェストおよびデプロイ設定

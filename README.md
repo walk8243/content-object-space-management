@@ -135,6 +135,27 @@ graph TD
 |`services/distribution-service/`|Bun / TypeScript|Read 専用配信サービス|
 |`infra/`|Docker Compose / GKE マニフェスト|配置方針は [infra/README.md](./infra/README.md) を参照|
 
+## ローカル開発・最小 E2E 起動クイックスタート
+
+Docker Compose v2 を用いて、インフラ基盤（Cloud SQL 相当 PostgreSQL / Cloud Storage (GCS) エミュレータ / Cloud Pub/Sub エミュレータ）と 4 サービスを一括起動できます。詳細は [infra/local/README.md](./infra/local/README.md) を参照してください。
+
+```bash
+# インフラ基盤 + 4 サービスを一括ビルド・起動（Web UI: http://localhost:3000/）
+docker compose -f infra/local/compose.yaml --profile app up -d --build
+
+# インフラ基盤のみ起動（各サービスをホスト側で開発する場合）
+docker compose -f infra/local/compose.yaml up -d
+
+# 隔離環境での最小 E2E 自動スモークテスト（Linux / macOS / Git Bash）
+sh infra/local/scripts/e2e-smoke-test.sh
+```
+
+Windows PowerShell 7+:
+
+```powershell
+pwsh -File infra/local/scripts/e2e-smoke-test.ps1
+```
+
 ## 開発方針
 
 - **リポジトリ構成**: 上記のモノレポ構成を採用します（Phase 1 で確定）。
