@@ -1,7 +1,9 @@
 package xyz.walk8243.cosm.ingestion.domain;
 
 import java.util.Arrays;
+import lombok.RequiredArgsConstructor;
 
+@RequiredArgsConstructor
 public enum ConversionStatus {
 	PENDING("pending"),
 	PROCESSING("processing"),
@@ -9,10 +11,6 @@ public enum ConversionStatus {
 	FAILED("failed");
 
 	private final String value;
-
-	ConversionStatus(String value) {
-		this.value = value;
-	}
 
 	public String value() {
 		return value;

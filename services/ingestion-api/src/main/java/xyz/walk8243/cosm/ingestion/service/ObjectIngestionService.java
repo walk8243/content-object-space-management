@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -25,6 +26,7 @@ import xyz.walk8243.cosm.ingestion.service.ImageFormatDetector.ImageFormat;
 import xyz.walk8243.cosm.ingestion.storage.StorageClient;
 
 @Service
+@RequiredArgsConstructor
 public class ObjectIngestionService {
 
 	private static final Logger log = LoggerFactory.getLogger(ObjectIngestionService.class);
@@ -41,22 +43,6 @@ public class ObjectIngestionService {
 	private final PubSubClient pubSubClient;
 	private final TransactionTemplate transactionTemplate;
 	private final CosmProperties properties;
-
-	public ObjectIngestionService(
-			SpaceRepository spaceRepository,
-			CosmObjectRepository objectRepository,
-			StorageClient storageClient,
-			PubSubClient pubSubClient,
-			TransactionTemplate transactionTemplate,
-			CosmProperties properties
-	) {
-		this.spaceRepository = spaceRepository;
-		this.objectRepository = objectRepository;
-		this.storageClient = storageClient;
-		this.pubSubClient = pubSubClient;
-		this.transactionTemplate = transactionTemplate;
-		this.properties = properties;
-	}
 
 	public CosmObject uploadImage(UUID spaceId, String originalFilename, byte[] content) {
 		spaceRepository.findById(spaceId)

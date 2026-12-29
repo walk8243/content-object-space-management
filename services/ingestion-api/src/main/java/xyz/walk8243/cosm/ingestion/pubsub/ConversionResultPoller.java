@@ -5,9 +5,9 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.JacksonException;
@@ -17,6 +17,7 @@ import xyz.walk8243.cosm.ingestion.pubsub.PubSubClient.ReceivedPubSubMessage;
 import xyz.walk8243.cosm.ingestion.service.ConversionResultService;
 
 @Component
+@RequiredArgsConstructor
 public class ConversionResultPoller {
 
 	private static final Logger log = LoggerFactory.getLogger(ConversionResultPoller.class);
@@ -26,32 +27,13 @@ public class ConversionResultPoller {
 	private final ObjectMapper objectMapper;
 	private final ConversionResultService resultService;
 	private final CosmProperties properties;
-	private final LongSupplier clock;
+	private LongSupplier clock = System::currentTimeMillis;
 	private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
 	private final AtomicLong nextAllowedPollEpochMs = new AtomicLong(0L);
 
-	@Autowired
-	public ConversionResultPoller(
-			PubSubClient pubSubClient,
-			ObjectMapper objectMapper,
-			ConversionResultService resultService,
-			CosmProperties properties
-	) {
-		this(pubSubClient, objectMapper, resultService, properties, System::currentTimeMillis);
-	}
-
-	ConversionResultPoller(
-			PubSubClient pubSubClient,
-			ObjectMapper objectMapper,
-			ConversionResultService resultService,
-			CosmProperties properties,
-			LongSupplier clock
-	) {
-		this.pubSubClient = pubSubClient;
-		this.objectMapper = objectMapper;
-		this.resultService = resultService;
-		this.properties = properties;
+	ConversionResultPoller withClock(LongSupplier clock) {
 		this.clock = clock;
+		return this;
 	}
 
 	@Scheduled(fixedDelayString = "${cosm.pubsub.results-poller.fixed-delay-ms:1000}")

@@ -65,7 +65,7 @@ class ConversionResultPollerTest {
 		};
 
 		ConversionResultPoller poller = new ConversionResultPoller(
-				pubSubClient, objectMapper, noopService, testProperties(), nowMs::get);
+				pubSubClient, objectMapper, noopService, testProperties()).withClock(nowMs::get);
 
 		// 1st failure -> backoff 2000ms (until 12_000ms)
 		poller.scheduledPoll();
@@ -137,7 +137,7 @@ class ConversionResultPollerTest {
 		};
 
 		ConversionResultPoller poller = new ConversionResultPoller(
-				pubSubClient, objectMapper, service, testProperties(), () -> 0L);
+				pubSubClient, objectMapper, service, testProperties());
 
 		int acknowledgedCount = poller.pollOnce();
 		assertEquals(4, acknowledgedCount);

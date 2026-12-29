@@ -3,6 +3,7 @@ package xyz.walk8243.cosm.ingestion.service;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
+import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -12,15 +13,12 @@ import xyz.walk8243.cosm.ingestion.pubsub.ConversionResultMessage;
 import xyz.walk8243.cosm.ingestion.repository.CosmObjectRepository;
 
 @Service
+@RequiredArgsConstructor
 public class ConversionResultService {
 
 	private static final Logger log = LoggerFactory.getLogger(ConversionResultService.class);
 
 	private final CosmObjectRepository objectRepository;
-
-	public ConversionResultService(CosmObjectRepository objectRepository) {
-		this.objectRepository = objectRepository;
-	}
 
 	@Transactional
 	public void applyResult(ConversionResultMessage result) {

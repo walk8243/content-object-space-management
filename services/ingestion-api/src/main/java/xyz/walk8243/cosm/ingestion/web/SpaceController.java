@@ -1,6 +1,7 @@
 package xyz.walk8243.cosm.ingestion.web;
 
 import java.util.List;
+import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -9,13 +10,10 @@ import xyz.walk8243.cosm.ingestion.repository.SpaceRepository;
 
 @RestController
 @RequestMapping("/api/v1/spaces")
+@RequiredArgsConstructor
 public class SpaceController {
 
 	private final SpaceRepository spaceRepository;
-
-	public SpaceController(SpaceRepository spaceRepository) {
-		this.spaceRepository = spaceRepository;
-	}
 
 	@GetMapping
 	public List<SpaceResponse> listSpaces() {

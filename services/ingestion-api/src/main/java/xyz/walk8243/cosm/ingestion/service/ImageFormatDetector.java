@@ -2,10 +2,14 @@ package xyz.walk8243.cosm.ingestion.service;
 
 import java.util.Locale;
 import java.util.regex.Pattern;
+import lombok.AccessLevel;
+import lombok.NoArgsConstructor;
+import lombok.RequiredArgsConstructor;
 import xyz.walk8243.cosm.ingestion.exception.BadRequestException;
 import xyz.walk8243.cosm.ingestion.exception.PayloadTooLargeException;
 import xyz.walk8243.cosm.ingestion.exception.UnsupportedMediaFormatException;
 
+@NoArgsConstructor(access = AccessLevel.PRIVATE)
 public final class ImageFormatDetector {
 
 	private static final byte[] PNG_SIGNATURE = new byte[] {
@@ -19,9 +23,7 @@ public final class ImageFormatDetector {
 	private static final Pattern VALID_EXTENSION = Pattern.compile("^[a-zA-Z0-9]{1,10}$");
 	private static final int MAX_FILENAME_LENGTH = 128;
 
-	private ImageFormatDetector() {
-	}
-
+	@RequiredArgsConstructor
 	public enum ImageFormat {
 		JPEG("image/jpeg", "jpg"),
 		PNG("image/png", "png"),
@@ -29,11 +31,6 @@ public final class ImageFormatDetector {
 
 		private final String contentType;
 		private final String extension;
-
-		ImageFormat(String contentType, String extension) {
-			this.contentType = contentType;
-			this.extension = extension;
-		}
 
 		public String contentType() {
 			return contentType;

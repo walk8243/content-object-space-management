@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import tools.jackson.core.type.TypeReference;
@@ -20,6 +21,7 @@ import xyz.walk8243.cosm.ingestion.domain.ObjectStatus;
 import xyz.walk8243.cosm.ingestion.domain.ObjectType;
 
 @Repository
+@RequiredArgsConstructor
 public class CosmObjectRepository {
 
 	private static final TypeReference<Map<String, Object>> MAP_TYPE_REF = new TypeReference<>() {
@@ -27,11 +29,6 @@ public class CosmObjectRepository {
 
 	private final JdbcClient jdbcClient;
 	private final ObjectMapper objectMapper;
-
-	public CosmObjectRepository(JdbcClient jdbcClient, ObjectMapper objectMapper) {
-		this.jdbcClient = jdbcClient;
-		this.objectMapper = objectMapper;
-	}
 
 	public void insertObjectWithTypes(CosmObject object, List<ObjectType> types) {
 		jdbcClient.sql("""

@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.List;
 import java.util.UUID;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -21,13 +22,10 @@ import xyz.walk8243.cosm.ingestion.service.ObjectIngestionService;
 
 @RestController
 @RequestMapping("/api/v1/spaces/{spaceId}/objects")
+@RequiredArgsConstructor
 public class CosmObjectController {
 
 	private final ObjectIngestionService ingestionService;
-
-	public CosmObjectController(ObjectIngestionService ingestionService) {
-		this.ingestionService = ingestionService;
-	}
 
 	@PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
 	public ResponseEntity<CosmObjectResponse> uploadObject(

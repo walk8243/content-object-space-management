@@ -6,18 +6,16 @@ import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import xyz.walk8243.cosm.ingestion.domain.Space;
 
 @Repository
+@RequiredArgsConstructor
 public class SpaceRepository {
 
 	private final JdbcClient jdbcClient;
-
-	public SpaceRepository(JdbcClient jdbcClient) {
-		this.jdbcClient = jdbcClient;
-	}
 
 	public List<Space> findAll() {
 		return jdbcClient.sql("""

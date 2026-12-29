@@ -1,17 +1,15 @@
 package xyz.walk8243.cosm.ingestion.domain;
 
 import java.util.Arrays;
+import lombok.RequiredArgsConstructor;
 
+@RequiredArgsConstructor
 public enum ObjectStatus {
 	ACTIVE("active"),
 	ARCHIVED("archived"),
 	DELETED("deleted");
 
 	private final String value;
-
-	ObjectStatus(String value) {
-		this.value = value;
-	}
 
 	public String value() {
 		return value;
