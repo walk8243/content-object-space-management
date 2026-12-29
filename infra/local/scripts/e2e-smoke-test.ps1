@@ -202,7 +202,7 @@ try {
 
     Write-Log '2/9 Starting isolated full E2E Compose stack...'
     $StackStarted = $true
-    $upArgs = if ($NoBuild) { @('up', '-d') } else { @('up', '-d', '--build') }
+    $upArgs = if ($NoBuild) { @('up', '-d', '--no-build') } else { @('up', '-d', '--build') }
     [void](Invoke-Compose -Arguments $upArgs -MergeStderr)
 
     Write-Log '3/9 Waiting for all infra and app services to become healthy...'
