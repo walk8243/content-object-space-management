@@ -6,6 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
+import xyz.walk8243.cosm.ingestion.exception.BadRequestException;
+import xyz.walk8243.cosm.ingestion.exception.PayloadTooLargeException;
+import xyz.walk8243.cosm.ingestion.exception.UnsupportedMediaFormatException;
 import xyz.walk8243.cosm.ingestion.service.ImageFormatDetector.ImageFormat;
 
 class ImageFormatDetectorTest {

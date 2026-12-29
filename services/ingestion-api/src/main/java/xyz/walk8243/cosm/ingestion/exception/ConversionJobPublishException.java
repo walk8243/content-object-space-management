@@ -1,4 +1,4 @@
-package xyz.walk8243.cosm.ingestion.service;
+package xyz.walk8243.cosm.ingestion.exception;
 
 public class ConversionJobPublishException extends RuntimeException {
 

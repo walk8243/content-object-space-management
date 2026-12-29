@@ -2,6 +2,9 @@ package xyz.walk8243.cosm.ingestion.service;
 
 import java.util.Locale;
 import java.util.regex.Pattern;
+import xyz.walk8243.cosm.ingestion.exception.BadRequestException;
+import xyz.walk8243.cosm.ingestion.exception.PayloadTooLargeException;
+import xyz.walk8243.cosm.ingestion.exception.UnsupportedMediaFormatException;
 
 public final class ImageFormatDetector {
 

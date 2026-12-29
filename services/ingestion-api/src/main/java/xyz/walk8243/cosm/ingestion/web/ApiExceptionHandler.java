@@ -9,12 +9,12 @@ import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import xyz.walk8243.cosm.ingestion.domain.ApiErrorResponse;
-import xyz.walk8243.cosm.ingestion.service.BadRequestException;
-import xyz.walk8243.cosm.ingestion.service.ConversionJobPublishException;
-import xyz.walk8243.cosm.ingestion.service.PayloadTooLargeException;
-import xyz.walk8243.cosm.ingestion.service.ResourceNotFoundException;
-import xyz.walk8243.cosm.ingestion.service.StorageUploadException;
-import xyz.walk8243.cosm.ingestion.service.UnsupportedMediaFormatException;
+import xyz.walk8243.cosm.ingestion.exception.BadRequestException;
+import xyz.walk8243.cosm.ingestion.exception.ConversionJobPublishException;
+import xyz.walk8243.cosm.ingestion.exception.PayloadTooLargeException;
+import xyz.walk8243.cosm.ingestion.exception.ResourceNotFoundException;
+import xyz.walk8243.cosm.ingestion.exception.StorageUploadException;
+import xyz.walk8243.cosm.ingestion.exception.UnsupportedMediaFormatException;
 
 @RestControllerAdvice
 public class ApiExceptionHandler {

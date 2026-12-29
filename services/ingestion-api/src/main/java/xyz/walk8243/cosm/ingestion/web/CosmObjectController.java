@@ -15,9 +15,9 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import xyz.walk8243.cosm.ingestion.domain.CosmObject;
 import xyz.walk8243.cosm.ingestion.domain.CosmObjectResponse;
-import xyz.walk8243.cosm.ingestion.service.BadRequestException;
+import xyz.walk8243.cosm.ingestion.exception.BadRequestException;
+import xyz.walk8243.cosm.ingestion.exception.PayloadTooLargeException;
 import xyz.walk8243.cosm.ingestion.service.ObjectIngestionService;
-import xyz.walk8243.cosm.ingestion.service.PayloadTooLargeException;
 
 @RestController
 @RequestMapping("/api/v1/spaces/{spaceId}/objects")
