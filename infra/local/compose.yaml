@@ -79,6 +79,151 @@ services:
       - ./scripts:/scripts:ro
     entrypoint: ["sh", "/scripts/init-emulators.sh"]
 
+  ingestion-api:
+    profiles: ["app"]
+    build:
+      context: ../../services/ingestion-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      gcs-emulator:
+        condition: service_started
+      pubsub-emulator:
+        condition: service_healthy
+      emulator-init:
+        condition: service_completed_successfully
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-cosm}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-cosm}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-cosm_local_dev}
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-cosm-local}
+      STORAGE_EMULATOR_HOST: http://gcs-emulator:4443
+      GCS_BUCKET_VERIFIED: ${GCS_BUCKET_VERIFIED:-cosm-verified-local}
+      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      PUBSUB_TOPIC_CONVERSION_JOBS: ${PUBSUB_TOPIC_CONVERSION_JOBS:-cosm-conversion-jobs}
+      PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS: ${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS:-cosm-conversion-results-ingestion}
+      COSM_CORS_ALLOWED_ORIGINS: http://localhost:${WEB_PORT:-3000}
+    ports:
+      - "${INGESTION_API_PORT:-8080}:8080"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 18
+      start_period: 15s
+
+  conversion-worker:
+    profiles: ["app"]
+    build:
+      context: ../../services/conversion-worker
+    restart: unless-stopped
+    depends_on:
+      gcs-emulator:
+        condition: service_started
+      pubsub-emulator:
+        condition: service_healthy
+      emulator-init:
+        condition: service_completed_successfully
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8081"
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-cosm-local}
+      STORAGE_EMULATOR_HOST: http://gcs-emulator:4443
+      GCS_BUCKET_VERIFIED: ${GCS_BUCKET_VERIFIED:-cosm-verified-local}
+      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      PUBSUB_SUBSCRIPTION_CONVERSION_JOBS: ${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS:-cosm-conversion-jobs-worker}
+      PUBSUB_TOPIC_CONVERSION_RESULTS: ${PUBSUB_TOPIC_CONVERSION_RESULTS:-cosm-conversion-results}
+    ports:
+      - "${CONVERSION_WORKER_PORT:-8081}:8081"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /health HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"service\":\"conversion-worker\"' <&3",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  distribution-service:
+    profiles: ["app"]
+    build:
+      context: ../../services/distribution-service
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      gcs-emulator:
+        condition: service_started
+      emulator-init:
+        condition: service_completed_successfully
+      ingestion-api:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8082"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-cosm}
+      POSTGRES_USER: ${POSTGRES_USER:-cosm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cosm_local_dev}
+      STORAGE_EMULATOR_HOST: http://gcs-emulator:4443
+      GCS_BUCKET_VERIFIED: ${GCS_BUCKET_VERIFIED:-cosm-verified-local}
+      COSM_CORS_ALLOWED_ORIGINS: http://localhost:${WEB_PORT:-3000}
+    ports:
+      - "${DISTRIBUTION_SERVICE_PORT:-8082}:8082"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bun",
+          "-e",
+          "fetch('http://127.0.0.1:8082/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  web:
+    profiles: ["app"]
+    build:
+      context: ../../apps/web
+    restart: unless-stopped
+    depends_on:
+      ingestion-api:
+        condition: service_healthy
+      distribution-service:
+        condition: service_healthy
+    environment:
+      INGESTION_API_URL: http://ingestion-api:8080
+      DISTRIBUTION_SERVICE_URL: http://distribution-service:8082
+      COSM_DEFAULT_SPACE_ID: ${COSM_DEFAULT_SPACE_ID:-00000000-0000-0000-0000-000000000001}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
 volumes:
   cosm_postgres_data:
   cosm_gcs_data:

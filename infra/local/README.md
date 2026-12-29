@@ -3,7 +3,7 @@
 Docker Compose v2 を用いて、COSM のローカル開発に必要な GCP マネージドサービス相当のインフラ基盤を一括起動する環境です。
 
 > [!NOTE]
-> アプリケーション本体（Web UI / Ingestion API / Conversion Worker / Distribution Service）はこの Compose 定義に含めていません。各サービスはホスト側で起動するか、後続の Issue（#7）で必要に応じて統合します。
+> デフォルト起動（プロファイル指定なし）ではインフラ基盤のみを起動します。4 アプリケーション（`ingestion-api` / `conversion-worker` / `distribution-service` / `web`）を一括ビルド・起動する場合は `--profile app` を指定してください。
 
 ## 構成サービスとポート
 
@@ -18,6 +18,15 @@ Docker Compose v2 を用いて、COSM のローカル開発に必要な GCP マ�
 
 > [!TIP]
 > `pubsub-emulator` は仕様上インメモリで動作します。コンテナを再作成した場合は `emulator-init` が再度実行される（または手動再実行する）ことで Topic / Subscription をべき等に再作成できます。
+
+### アプリケーションサービス（`--profile app` 指定時）
+
+| サービス | 技術スタック | デフォルトポート | 主な接続先・責務（`AGENTS.md` 準拠） |
+| :--- | :--- | :--- | :--- |
+| `ingestion-api` | Spring Boot 4.x / Java 25 | `8080` | Cloud SQL (PostgreSQL) Write・Cloud Storage (Verified)・Cloud Pub/Sub（Flyway 自動適用） |
+| `conversion-worker` | Rust | `8081` | Cloud Storage (Verified)・Cloud Pub/Sub のみ（**DB・Quarantine バケット非接続**） |
+| `distribution-service` | Bun / TypeScript | `8082` | Read 専用 Cloud SQL (PostgreSQL)・Cloud Storage (Verified) のみ（`ingestion-api` healthy 後起動） |
+| `web` | Next.js (`standalone`) | `3000` | 入稿・状態一覧は `ingestion-api:8080`、画像実体配信は `distribution-service:8082` へ分離接続 |
 
 ## 自動作成される初期リソース
 
@@ -55,7 +64,7 @@ Copy-Item infra/local/.env.example infra/local/.env
 
 リポジトリルートから実行する例です。
 
-### 起動
+### 起動（インフラ基盤のみ）
 
 ```bash
 docker compose -f infra/local/compose.yaml up -d
@@ -64,6 +73,28 @@ docker compose -f infra/local/compose.yaml ps -a
 ```
 
 `emulator-init` のログに `All emulator resources are initialized.` が出力され、`ps -a` で `postgres` と `pubsub-emulator` が `healthy`、`gcs-emulator` が `running`、`emulator-init` が `exited (0)` になっていれば起動完了です。
+
+### 起動（インフラ基盤 + 4 サービス一括 E2E 環境）
+
+```bash
+docker compose -f infra/local/compose.yaml --profile app up -d --build
+docker compose -f infra/local/compose.yaml --profile app ps -a
+```
+
+- Web UI: `http://localhost:3000/`（ヘルスチェック: `/api/health`）
+- Ingestion API: `http://localhost:8080/actuator/health`
+- Conversion Worker: `http://localhost:8081/health`
+- Distribution Service: `http://localhost:8082/health`
+
+停止・削除時も `--profile app` を付けて実行します。
+
+```bash
+# 停止（データ保持）
+docker compose -f infra/local/compose.yaml --profile app down
+
+# 完全リセット（ボリューム削除）
+docker compose -f infra/local/compose.yaml --profile app down -v
+```
 
 ### 初期化のべき等性確認（再実行）
 
@@ -137,6 +168,40 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/smoke-test.ps1
 5. Cloud Storage エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 2 バケット存在確認、アップロード（POST）→ ダウンロード内容一致（GET）→ 削除（DELETE）→ 削除後 HTTP `404` 確認
 6. Cloud Pub/Sub エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 2 Topic / 2 Subscription 存在確認、両系統（`cosm-conversion-jobs` / `cosm-conversion-results`）の Publish → Pull 内容一致 → Acknowledge → 再 Pull 空キュー確認
 7. ホスト公開ポート到達性（PostgreSQL ポートバインド、Cloud Storage / Cloud Pub/Sub HTTP エンドポイント疎通）
+
+## 最小 E2E 自動スモークテスト（`--profile app`）
+
+インフラ基盤 + 4 サービスを隔離プロジェクト（デフォルト: `cosm-local-e2e-<pid>`、非衝突ポート `25432` / `24443` / `28085` / `28080` / `28081` / `28082` / `23000`）で一括起動し、「画像アップロード → 非同期 `thumbnail_png` 変換 → `ready` 反映 → Read 専用配信検証（`405` 含む）→ 元画像/サムネイル PNG 寸法検証（`640x480` / `320x240`）」までを自動検証します。終了時は成否にかかわらず `--profile app down -v --remove-orphans --rmi local`（`E2E_NO_BUILD=1` 指定時は `--rmi local` 省略）でクリーンアップします。
+
+### 実行コマンド
+
+Linux / macOS / CI / Git Bash:
+
+```bash
+sh infra/local/scripts/e2e-smoke-test.sh
+```
+
+Windows PowerShell 7+:
+
+```powershell
+pwsh -File infra/local/scripts/e2e-smoke-test.ps1
+```
+
+Windows PowerShell 5.1:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File infra/local/scripts/e2e-smoke-test.ps1
+```
+
+ビルド済みイメージを再利用して高速実行したい場合は `E2E_NO_BUILD=1` を指定できます。
+
+| 環境変数 | デフォルト値 | 用途 |
+| :--- | :--- | :--- |
+| `E2E_COMPOSE_PROJECT_NAME` | `cosm-local-e2e-<pid>` | 隔離 E2E 用 Compose プロジェクト名 |
+| `E2E_POSTGRES_PORT` / `E2E_GCS_PORT` / `E2E_PUBSUB_PORT` | `25432` / `24443` / `28085` | インフラ公開ポート |
+| `E2E_INGESTION_API_PORT` / `E2E_CONVERSION_WORKER_PORT` / `E2E_DISTRIBUTION_SERVICE_PORT` / `E2E_WEB_PORT` | `28080` / `28081` / `28082` / `23000` | 各アプリ公開ポート |
+| `E2E_WAIT_TIMEOUT_SECONDS` | `180` | 起動・ヘルスチェック待機タイムアウト（秒） |
+| `E2E_NO_BUILD` | `0` | `1` 指定時は `--build` を省略 |
 
 ## 疎通確認手順
 
