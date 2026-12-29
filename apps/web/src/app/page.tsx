@@ -1,5 +1,28 @@
+import { connection } from "next/server";
+import { Suspense } from "react";
 import { CosmDashboard } from "../components/cosm-dashboard.tsx";
-import { DEFAULT_SPACE_ID } from "../lib/config.ts";
+import { DEFAULT_SPACE_ID, loadWebServerConfig } from "../lib/config.ts";
+
+async function RuntimeDashboard() {
+  // Wait for an incoming request so COSM_DEFAULT_SPACE_ID is resolved at runtime, not build time.
+  await connection();
+
+  let initialDefaultSpaceId = DEFAULT_SPACE_ID;
+  let initialConfigError: string | null = null;
+  try {
+    initialDefaultSpaceId = loadWebServerConfig().defaultSpaceId;
+  } catch (error: unknown) {
+    initialConfigError =
+      error instanceof Error ? error.message : "サーバー環境変数の設定が不正です。";
+  }
+
+  return (
+    <CosmDashboard
+      initialDefaultSpaceId={initialDefaultSpaceId}
+      initialConfigError={initialConfigError}
+    />
+  );
+}
 
 export default function HomePage() {
   return (
@@ -18,7 +41,15 @@ export default function HomePage() {
         </p>
       </header>
 
-      <CosmDashboard spaceId={DEFAULT_SPACE_ID} />
+      <Suspense
+        fallback={
+          <div className="rounded-xl border border-zinc-200 bg-white p-10 text-center text-sm text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+            Space 設定を読み込んでいます...
+          </div>
+        }
+      >
+        <RuntimeDashboard />
+      </Suspense>
 
       <footer className="flex flex-wrap items-center gap-4 border-t border-zinc-200 pt-6 text-sm text-zinc-600 dark:border-zinc-800 dark:text-zinc-400">
         <a

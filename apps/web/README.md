@@ -2,9 +2,10 @@
 
 Next.js（TypeScript / npm / App Router / `output: "standalone"`）で構築した COSM の Web UI です。
 
-## 主な機能（Phase 1 MVP）
+## 主な機能
 
-- デフォルト Space（`00000000-0000-0000-0000-000000000001`）への画像アップロード（JPEG / PNG / WebP、上限 10 MB）
+- ランタイム環境変数 `COSM_DEFAULT_SPACE_ID` を初期選択とした Space 一覧動的取得（`GET /api/spaces`）と Space 切り替え UI（未登録時は警告を表示しつつ既存 Space へ切り替え可能、リロード時は初期選択へ復帰）
+- 選択中 Space への画像アップロード（JPEG / PNG / WebP、上限 10 MB）
 - Object 一覧・各 Type（`original`, `thumbnail_png`）の変換ステータス表示（`pending` / `processing` / `ready` / `failed`）
 - 未完了ジョブが存在する間の 2 秒自動ポーリングおよび手動更新
 - `ready` 状態の `thumbnail_png` サムネイルプレビュー表示と `original` / `thumbnail_png` への配信リンク
@@ -16,6 +17,7 @@ Next.js（TypeScript / npm / App Router / `output: "standalone"`）で構築し�
 | Route Handler | 接続先サービス | 用途 |
 | :--- | :--- | :--- |
 | `GET /api/health` | なし | Web UI ヘルスチェック |
+| `GET /api/spaces` | Ingestion API (`INGESTION_API_URL`) | Space 一覧およびランタイム `defaultSpaceId` の取得 |
 | `GET /api/spaces/[spaceId]/objects` | Ingestion API (`INGESTION_API_URL`) | Object / Type 一覧・変換ステータス取得 |
 | `POST /api/spaces/[spaceId]/objects` | Ingestion API (`INGESTION_API_URL`) | `multipart/form-data` 画像アップロード |
 | `GET` / `HEAD` `/api/media/[spaceId]/[objectId]/[typeName]` | Distribution Service (`DISTRIBUTION_SERVICE_URL`, Read 専用) | 画像実体（`original` / `thumbnail_png`）配信プロキシ |
@@ -26,7 +28,7 @@ Next.js（TypeScript / npm / App Router / `output: "standalone"`）で構築し�
 | :--- | :--- | :--- |
 | `INGESTION_API_URL` | `http://localhost:8080` | Ingestion API のベース URL |
 | `DISTRIBUTION_SERVICE_URL` | `http://localhost:8082` | Distribution Service（Read 専用）のベース URL |
-| `COSM_DEFAULT_SPACE_ID` | `00000000-0000-0000-0000-000000000001` | サーバー設定 helper のデフォルト Space ID |
+| `COSM_DEFAULT_SPACE_ID` | `00000000-0000-0000-0000-000000000001` | Web UI の初期選択 Space ID（コンテナ起動時にランタイム反映） |
 
 ## ローカル開発
 

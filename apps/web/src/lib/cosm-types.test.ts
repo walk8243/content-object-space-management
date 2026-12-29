@@ -10,12 +10,18 @@ import {
 import {
   MAX_UPLOAD_SIZE_BYTES,
   buildDistributionMediaPath,
+  buildSpaceSelectOptions,
+  findSpaceById,
   formatBytes,
   hasActiveConversions,
+  isSpaceRegistered,
   isValidTypeName,
   isValidUuid,
+  parseSpacesDirectoryResponse,
+  parseUpstreamSpacesList,
   validateUploadFile,
   type CosmObjectItem,
+  type CosmSpaceItem,
 } from "./cosm-types.ts";
 
 function sampleObject(statuses: readonly ("pending" | "processing" | "ready" | "failed")[]): CosmObjectItem {
@@ -133,4 +139,195 @@ test("formatBytes formats byte sizes cleanly", () => {
   assert.equal(formatBytes(512), "512 B");
   assert.equal(formatBytes(2048), "2.0 KB");
   assert.equal(formatBytes(5 * 1024 * 1024), "5.00 MB");
+});
+
+const SAMPLE_SPACES: readonly CosmSpaceItem[] = [
+  {
+    id: DEFAULT_SPACE_ID,
+    slug: "default",
+    name: "Default Space",
+    createdAt: "2026-12-29T10:00:00Z",
+    updatedAt: "2026-12-29T10:00:00Z",
+  },
+  {
+    id: "00000000-0000-0000-0000-00000000000a",
+    slug: "marketing",
+    name: "Marketing Team",
+    createdAt: "2026-12-29T11:00:00Z",
+    updatedAt: "2026-12-29T11:00:00Z",
+  },
+];
+
+test("parseUpstreamSpacesList accepts empty and valid arrays and rejects malformed payloads", () => {
+  assert.deepEqual(parseUpstreamSpacesList([]), []);
+  assert.deepEqual(
+    parseUpstreamSpacesList([
+      {
+        id: ` ${DEFAULT_SPACE_ID} `,
+        slug: " default ",
+        name: " Default Space ",
+        createdAt: " 2026-12-29T10:00:00Z ",
+        updatedAt: " 2026-12-29T10:00:00Z ",
+      },
+    ]),
+    [SAMPLE_SPACES[0]],
+  );
+
+  assert.equal(parseUpstreamSpacesList({ spaces: [] }), null);
+  assert.equal(parseUpstreamSpacesList([null]), null);
+  assert.equal(
+    parseUpstreamSpacesList([
+      {
+        id: "not-a-uuid",
+        slug: "default",
+        name: "Default Space",
+        createdAt: "2026-12-29T10:00:00Z",
+        updatedAt: "2026-12-29T10:00:00Z",
+      },
+    ]),
+    null,
+  );
+  assert.equal(
+    parseUpstreamSpacesList([
+      {
+        id: DEFAULT_SPACE_ID,
+        slug: "   ",
+        name: "Default Space",
+        createdAt: "2026-12-29T10:00:00Z",
+        updatedAt: "2026-12-29T10:00:00Z",
+      },
+    ]),
+    null,
+  );
+  assert.equal(
+    parseUpstreamSpacesList([
+      {
+        id: DEFAULT_SPACE_ID,
+        slug: "default",
+        name: "",
+        createdAt: "2026-12-29T10:00:00Z",
+        updatedAt: "2026-12-29T10:00:00Z",
+      },
+    ]),
+    null,
+  );
+  assert.equal(
+    parseUpstreamSpacesList([
+      {
+        id: DEFAULT_SPACE_ID,
+        slug: "default",
+        name: "Default Space",
+        createdAt: "",
+        updatedAt: "2026-12-29T10:00:00Z",
+      },
+    ]),
+    null,
+  );
+  assert.equal(
+    parseUpstreamSpacesList([
+      {
+        id: DEFAULT_SPACE_ID,
+        slug: "default",
+        name: "Default Space",
+        createdAt: "2026-12-29T10:00:00Z",
+        updatedAt: 123,
+      },
+    ]),
+    null,
+  );
+});
+
+test("parseSpacesDirectoryResponse validates defaultSpaceId and spaces list", () => {
+  assert.deepEqual(
+    parseSpacesDirectoryResponse({
+      defaultSpaceId: ` ${DEFAULT_SPACE_ID} `,
+      spaces: SAMPLE_SPACES,
+    }),
+    {
+      defaultSpaceId: DEFAULT_SPACE_ID,
+      spaces: SAMPLE_SPACES,
+    },
+  );
+  assert.equal(parseSpacesDirectoryResponse(null), null);
+  assert.equal(parseSpacesDirectoryResponse({ defaultSpaceId: "invalid", spaces: [] }), null);
+  assert.equal(parseSpacesDirectoryResponse({ defaultSpaceId: DEFAULT_SPACE_ID, spaces: {} }), null);
+});
+
+test("findSpaceById, isSpaceRegistered, and buildSpaceSelectOptions handle registered, unregistered, and uppercase UUIDs", () => {
+  assert.equal(findSpaceById(SAMPLE_SPACES, "00000000-0000-0000-0000-00000000000A")?.slug, "marketing");
+  assert.equal(isSpaceRegistered(SAMPLE_SPACES, "00000000-0000-0000-0000-00000000000A"), true);
+  assert.equal(isSpaceRegistered(SAMPLE_SPACES, "99999999-9999-9999-9999-999999999999"), false);
+
+  assert.deepEqual(
+    buildSpaceSelectOptions(SAMPLE_SPACES, DEFAULT_SPACE_ID, DEFAULT_SPACE_ID, true),
+    [
+      {
+        id: DEFAULT_SPACE_ID,
+        label: "Default Space (default) — デフォルト",
+        isDefault: true,
+        isRegistered: true,
+      },
+      {
+        id: "00000000-0000-0000-0000-00000000000a",
+        label: "Marketing Team (marketing)",
+        isDefault: false,
+        isRegistered: true,
+      },
+    ],
+  );
+
+  const unregisteredDefault = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  assert.deepEqual(
+    buildSpaceSelectOptions([], unregisteredDefault, unregisteredDefault, false),
+    [
+      {
+        id: unregisteredDefault,
+        label: `${unregisteredDefault} — デフォルト`,
+        isDefault: true,
+        isRegistered: false,
+      },
+    ],
+  );
+  assert.deepEqual(
+    buildSpaceSelectOptions(SAMPLE_SPACES, unregisteredDefault, unregisteredDefault, true),
+    [
+      {
+        id: unregisteredDefault,
+        label: `${unregisteredDefault}（未登録・デフォルト指定）`,
+        isDefault: true,
+        isRegistered: false,
+      },
+      {
+        id: DEFAULT_SPACE_ID,
+        label: "Default Space (default)",
+        isDefault: false,
+        isRegistered: true,
+      },
+      {
+        id: "00000000-0000-0000-0000-00000000000a",
+        label: "Marketing Team (marketing)",
+        isDefault: false,
+        isRegistered: true,
+      },
+    ],
+  );
+
+  const upperId = "00000000-0000-0000-0000-00000000000A";
+  assert.deepEqual(
+    buildSpaceSelectOptions(SAMPLE_SPACES, ` ${upperId} `, ` ${upperId} `, true),
+    [
+      {
+        id: DEFAULT_SPACE_ID,
+        label: "Default Space (default)",
+        isDefault: false,
+        isRegistered: true,
+      },
+      {
+        id: upperId,
+        label: "Marketing Team (marketing) — デフォルト",
+        isDefault: true,
+        isRegistered: true,
+      },
+    ],
+  );
 });
