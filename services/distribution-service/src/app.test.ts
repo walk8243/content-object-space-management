@@ -191,7 +191,7 @@ describe("handleRequest", () => {
     });
     expect((await handleRequest(new Request(url), quarantineDeps)).status).toBe(404);
 
-    // Reject path traversal or mismatched object key prefix
+    // Reject path traversal, dot-only, or trailing-slash object keys
     const traversalDeps = makeDeps({
       jobId: JOB_ID,
       storageBucket: "cosm-verified-local",
@@ -201,6 +201,40 @@ describe("handleRequest", () => {
       sizeBytes: 4,
     });
     expect((await handleRequest(new Request(url), traversalDeps)).status).toBe(404);
+
+    const singleDotDeps = makeDeps({
+      jobId: JOB_ID,
+      storageBucket: "cosm-verified-local",
+      storageObjectKey: `${SPACE_ID}/${OBJECT_ID}/thumbnail_png/${JOB_ID}/.`,
+      filename: ".",
+      contentType: "image/png",
+      sizeBytes: 4,
+    });
+    expect((await handleRequest(new Request(url), singleDotDeps)).status).toBe(404);
+
+    const trailingSlashDeps = makeDeps({
+      jobId: JOB_ID,
+      storageBucket: "cosm-verified-local",
+      storageObjectKey: `${SPACE_ID}/${OBJECT_ID}/thumbnail_png/${JOB_ID}/`,
+      filename: null,
+      contentType: "image/png",
+      sizeBytes: 4,
+    });
+    expect((await handleRequest(new Request(url), trailingSlashDeps)).status).toBe(404);
+
+    // Unsafe inline MIME types (e.g. text/html or image/svg+xml) fall back to application/octet-stream
+    const unsafeMimeDeps = makeDeps({
+      jobId: JOB_ID,
+      storageBucket: "cosm-verified-local",
+      storageObjectKey: VALID_KEY,
+      filename: "payload.html",
+      contentType: "text/html; charset=utf-8",
+      sizeBytes: 4,
+    });
+    const safeResp = await handleRequest(new Request(url), unsafeMimeDeps);
+    expect(safeResp.status).toBe(200);
+    expect(safeResp.headers.get("content-type")).toBe("application/octet-stream");
+    expect(safeResp.headers.get("x-content-type-options")).toBe("nosniff");
 
     const missingInGcs = makeDeps(
       {
@@ -244,12 +278,16 @@ describe("handleRequest", () => {
 });
 
 describe("GcsHttpStorageReader", () => {
-  test("streams GET, cancels body on HEAD, and classifies 404/500", async () => {
+  test("streams GET with URL-encoded object key and alt=media, cancels body on HEAD, and classifies 404/500", async () => {
+    let lastPathname = "";
+    let lastAlt = "";
     const mockServer = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch(req) {
         const u = new URL(req.url);
+        lastPathname = u.pathname;
+        lastAlt = u.searchParams.get("alt") ?? "";
         if (u.pathname.includes("missing")) {
           return new Response("not found", { status: 404 });
         }
@@ -268,6 +306,8 @@ describe("GcsHttpStorageReader", () => {
 
       const okGet = await reader.openObject(VALID_KEY, "GET");
       expect(okGet.kind).toBe("ok");
+      expect(lastPathname).toBe(`/storage/v1/b/cosm-verified-local/o/${encodeURIComponent(VALID_KEY)}`);
+      expect(lastAlt).toBe("media");
       if (okGet.kind === "ok") {
         expect(await new Response(okGet.body).text()).toBe("hello-media");
       }

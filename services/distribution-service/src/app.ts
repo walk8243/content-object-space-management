@@ -11,6 +11,14 @@ const READ_ONLY_METHODS = new Set(["GET", "HEAD"]);
 const MEDIA_ROUTE_REGEX = /^\/api\/v1\/spaces\/([^/]+)\/objects\/([^/]+)\/types\/([^/]+)$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TYPE_NAME_REGEX = /^[a-z0-9_]{1,64}$/;
+const SAFE_INLINE_CONTENT_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "video/mp4",
+  "video/mp2t",
+  "application/vnd.apple.mpegurl",
+]);
 
 export interface AppDependencies {
   readonly repository?: MediaMetadataRepository;
@@ -67,8 +75,21 @@ function safeDecodeSegment(segment: string): string | null {
 function sanitizeDispositionFilename(rawFilename: string | null, fallback: string): string {
   const candidate = (rawFilename ?? "").trim();
   const base = candidate.length > 0 ? candidate : fallback;
-  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^[._]+/, "");
+  const cleaned = base
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/\.+/g, ".")
+    .replace(/^[._]+|[._]+$/g, "");
   return cleaned.length > 0 ? cleaned.slice(0, 128) : fallback;
+}
+
+function resolveSafeContentType(dbContentType: string | null, storageContentType: string | null): string {
+  const raw = dbContentType && dbContentType.trim().length > 0 ? dbContentType : storageContentType;
+  if (!raw) {
+    return "application/octet-stream";
+  }
+  const essence = raw.split(";")[0]?.trim().toLowerCase() ?? "";
+  return SAFE_INLINE_CONTENT_TYPES.has(essence) ? essence : "application/octet-stream";
 }
 
 function isValidImmutableKey(
@@ -82,15 +103,24 @@ function isValidImmutableKey(
     return false;
   }
   const expectedPrefix = `${spaceId.toLowerCase()}/${objectId.toLowerCase()}/${typeName}/${jobId.toLowerCase()}/`;
-  if (!key.toLowerCase().startsWith(expectedPrefix)) {
+  if (!key.startsWith(expectedPrefix)) {
     return false;
   }
   const filename = key.slice(expectedPrefix.length);
-  return filename.length > 0 && !filename.includes("/");
+  return (
+    filename.length > 0 &&
+    filename === filename.trim() &&
+    filename !== "." &&
+    !filename.includes("/") &&
+    !/[\x00-\x1f\x7f]/.test(filename)
+  );
 }
 
 export async function handleRequest(request: Request, deps: AppDependencies = {}): Promise<Response> {
   const method = request.method.toUpperCase();
+  const allowedOrigins = deps.corsAllowedOrigins ?? DEFAULT_CORS_ALLOWED_ORIGINS;
+  const corsHeaders = buildCorsHeaders(request, allowedOrigins);
+
   if (!READ_ONLY_METHODS.has(method)) {
     return jsonResponse(
       {
@@ -99,7 +129,7 @@ export async function handleRequest(request: Request, deps: AppDependencies = {}
       },
       405,
       method,
-      { Allow: "GET, HEAD" },
+      { Allow: "GET, HEAD", ...corsHeaders },
     );
   }
 
@@ -113,16 +143,15 @@ export async function handleRequest(request: Request, deps: AppDependencies = {}
       },
       200,
       method,
+      corsHeaders,
     );
   }
 
   const match = MEDIA_ROUTE_REGEX.exec(url.pathname);
   if (!match) {
-    return jsonResponse({ error: "not_found" }, 404, method);
+    return jsonResponse({ error: "not_found" }, 404, method, corsHeaders);
   }
 
-  const allowedOrigins = deps.corsAllowedOrigins ?? DEFAULT_CORS_ALLOWED_ORIGINS;
-  const corsHeaders = buildCorsHeaders(request, allowedOrigins);
   const spaceId = safeDecodeSegment(match[1] ?? "");
   const objectId = safeDecodeSegment(match[2] ?? "");
   const typeName = safeDecodeSegment(match[3] ?? "");
@@ -219,7 +248,7 @@ export async function handleRequest(request: Request, deps: AppDependencies = {}
   }
 
   const headers = new Headers({
-    "Content-Type": record.contentType ?? storageResult.contentType ?? "application/octet-stream",
+    "Content-Type": resolveSafeContentType(record.contentType, storageResult.contentType),
     "Content-Disposition": `inline; filename="${sanitizeDispositionFilename(record.filename, `${typeName}.bin`)}"`,
     ETag: `"${record.jobId}"`,
     "Cache-Control": "no-cache",

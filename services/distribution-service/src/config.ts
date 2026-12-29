@@ -68,7 +68,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     if (pgHost.length === 0 || pgDb.length === 0 || pgUser.length === 0) {
       throw new Error("Invalid PostgreSQL connection settings: host, database, and user must not be empty");
     }
-    databaseUrl = `postgresql://${encodeURIComponent(pgUser)}:${encodeURIComponent(pgPassword)}@${pgHost}:${pgPort}/${encodeURIComponent(pgDb)}`;
+    const formattedHost = pgHost.includes(":") && !pgHost.startsWith("[") ? `[${pgHost}]` : pgHost;
+    databaseUrl = `postgresql://${encodeURIComponent(pgUser)}:${encodeURIComponent(pgPassword)}@${formattedHost}:${pgPort}/${encodeURIComponent(pgDb)}`;
   }
 
   const storageBaseUrl =
