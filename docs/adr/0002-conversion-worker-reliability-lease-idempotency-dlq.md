@@ -92,6 +92,7 @@
 ```
 
 - **数値制約**: Cloud Pub/Sub の `deadLetterPolicy.maxDeliveryAttempts` は **`5`〜`100`** の範囲のみ許可される（最小値 `5` をデフォルトとする）。`ackDeadlineSeconds` は **`10`〜`600`** 秒。
+- **初期化順序と冪等更新（`infra/local/scripts/init-emulators.sh`）**: `deadLetterPolicy` 付きサブスクリプション作成時の `404 NOT_FOUND` およびサブスクリプション未接続状態の DLQ トピックへの転送消失を防ぐため、必ず **`cosm-conversion-jobs-dlq` トピック → `cosm-conversion-jobs-dlq-ingestion` サブスクリプション → `cosm-conversion-jobs-worker` サブスクリプション** の順で初期化する。また、起動済みエミュレータへの再実行時に `PUT` が `409 Conflict` を返した場合も設定変更が反映されるよう `PATCH`（`updateMask=ackDeadlineSeconds,deadLetterPolicy,retryPolicy`）等で冪等に同期する。
 - **本番 GCP / GKE IAM 要件**: Cloud Pub/Sub がデッドレター転送を行うには、対象プロジェクトの **Cloud Pub/Sub Service Agent**（`service-<PROJECT_NUMBER>@gcp-sa-pubsub.iam.gserviceaccount.com`）に対し、以下の IAM ロールを付与する必要がある。
   - `cosm-conversion-jobs-dlq` トピックへの `roles/pubsub.publisher`
   - `cosm-conversion-jobs-worker` サブスクリプションへの `roles/pubsub.subscriber`
@@ -106,7 +107,7 @@ Conversion Worker はジョブ実行中、バックグラウンドのハート�
 | :--- | :--- | :--- |
 | `10 <= lease_extension_secs <= 600` | `60` | Cloud Pub/Sub API の有効範囲遵守 |
 | `renew_interval_secs * 3 <= lease_extension_secs` | `20`（`60 / 3`） | 1〜2 回の連続ネットワーク瞬断でもリース切れを防ぐ |
-| `modify_deadline_timeout_secs < renew_interval_secs` | `10`（`< 20`） | 1 回の延長 HTTP タイムアウトが次周期に重ならないようにする |
+| `modify_deadline_timeout_secs < renew_interval_secs` | `10`（`< 20`） | 1 回の延長 HTTP タイムアウトが次周期に重ならないようにする（現行 `GcpHttpPubSubClient` の共通タイムアウト `20` 秒を `:modifyAckDeadline` リクエスト単位の `RequestBuilder::timeout` で上書き適用） |
 | `max_lease_duration_secs >= lease_extension_secs` | `1800`（30 分） | 無限にリースを延長し続けるハング・暴走を防止 |
 
 #### 実行・停止・異常系の制御ルール
@@ -119,20 +120,20 @@ Conversion Worker はジョブ実行中、バックグラウンドのハート�
    - 正常完了（Ack）または一時失敗（Nack）を呼び出す前に、**必ずハートビートタスクをキャンセル（`CancellationToken` / `watch` または `abort()`）し、`JoinHandle::await` で停止完了を待機してから** `:acknowledge` または `:modifyAckDeadline(0)` を送信する。
    - これにより、Nack 後に遅延した延長リクエストが到着して再配信が遅れる競合や、Ack 後の無駄な `modifyAckDeadline` 通信を防ぐ。
 3. **Graceful Shutdown（`SIGTERM` / `Ctrl+C`）**:
-   - GKE の `terminationGracePeriodSeconds` より短い `shutdown_grace_secs`（例: 20 秒）の猶予内は新規 Pull を停止し、実行中ジョブの完了を待機する。
-   - 猶予時間内に完了できない場合は、ハートビートを停止・待機し、変換タスクを中断したうえでベストエフォートで明示的 Nack（`ackDeadlineSeconds = 0`）を送信し、別レプリカへ即座に引き継げるようにする。
+   - GKE の `terminationGracePeriodSeconds`（デフォルト 30 秒）より十分に短い `shutdown_grace_secs`（例: 20 秒）の猶予内は新規 Pull を停止し、Lease ハートビートを維持したまま実行中ジョブの完了を待機する。
+   - 猶予時間内に完了できない場合は、ハートビートを停止・待機し、変換タスクを中断したうえで `SIGKILL` 到達前に完了できるよう短いタイムアウト（`shutdown_grace_secs + nack_timeout < terminationGracePeriodSeconds`、例: 上限 5 秒）でベストエフォートに明示的 Nack（`ackDeadlineSeconds = 0`）を送信し、別レプリカへ即座に引き継げるようにする。
 
 ### 3.3 DB 非依存の 3 層べき等性制御と HLS コミットマーカー規約
 
 Worker から Cloud SQL (PostgreSQL) へ直接アクセスせず、以下の 3 層で重複配信・二重変換・状態破壊を防ぐ。
 
 1. **第 1 層: プロセス内の実行中 `job_id` 排他（`ActiveJobGuard`）**
-   - Worker 内に現在処理中の `job_id` を管理する `HashSet<String>`（RAII ドロップガード付き）を保持する。
-   - **重要（誤 Ack・スピン防止）**: 同一プロセス内で既に処理中の `job_id` を別メッセージ（別 `ack_id`）として重複受信した場合、**即座に Ack してはならない**（元タスクの直後に Pod がクラッシュするとジョブが消失する）。また、`ackDeadlineSeconds = 0` で即時 Nack するとホットループ（スピン）を引き起こす。そのため重複受信側は **Ack も即時 Nack もせず放置（または 1 回だけ短くリース延長して自然再配信待ち）** とする。
+   - Worker 内に現在処理中の `job_id` を管理する `Arc<Mutex<HashSet<String>>>` と RAII `Drop` ガード（panic・タイムアウト・シャットダウン中断時も確実に解放）を保持する。
+   - **重要（誤 Ack・スピン防止）**: バッチ Pull や並列ジョブ実行時に、同一プロセス内で既に処理中の `job_id` を別メッセージ（別 `ack_id`）として重複受信した場合、**即座に Ack してはならない**（元タスクの直後に Pod がクラッシュするとジョブが消失する）。また、`ackDeadlineSeconds = 0` で即時 Nack するとホットループ（スピン）を引き起こす。そのため重複受信側は **Ack も即時 Nack もせず放置（または 1 回だけ短くリース延長して自然再配信待ち）** とする。
 2. **第 2 層: Cloud Storage (GCS) 不変 ID パス出力オブジェクト事前確認（再変換スキップ）**
    - 変換処理および `processing` 通知の直前に、`GET /storage/v1/b/{encodedBucket}/o/{encodedTargetKey}`（メタデータ取得のみ、本体ダウンロードなし）で不変 ID パス（`/{space_id}/{object_id}/{type_name}/{job_id}/<filename>`）上の最終成果物が既に存在するか確認する。
-   - 出力アップロード時には `uploadType=multipart`（`multipart/related`）を用い、カスタムメタデータ（`cosmJobId`, `cosmWidth`, `cosmHeight`, `cosmOutputFilename`, `cosmTotalSizeBytes`）を付与して保存する。
-   - 事前確認で `200 OK` かつ `metadata.cosmJobId == job.job_id`（単一ファイル出力時は `size` も取得）を確認できた場合は、**再ダウンロード・再変換を完全にスキップし**、メタデータから `ConversionResultMessage::ready` を再構築して `cosm-conversion-results` へ Publish → Ack する。
+   - 出力アップロード時には `uploadType=multipart`（`multipart/related`）を用い、カスタムメタデータ（`cosmJobId`, `cosmWidth`, `cosmHeight`, `cosmOutputFilename`, `cosmTotalSizeBytes` — いずれも文字列値）を付与して保存する。
+   - 事前確認で `200 OK` かつ `metadata.cosmJobId == job.job_id` を確認できた場合は、**再ダウンロード・再変換を完全にスキップし**、メタデータ（`contentType`・単一ファイル時の `size` は Cloud Storage (GCS) 標準メタデータをフォールバック利用、`cosmWidth` / `cosmHeight` 欠損時は `None`）から `ConversionResultMessage::ready` を再構築して `cosm-conversion-results` へ Publish → Ack する。一方、ローリングアップデート中の旧 Worker 出力等で `metadata.cosmJobId` 自体が欠損しているオブジェクトは未コミット扱いとし、通常変換で同一不変 ID パスへ安全に上書きする。
    - **HLS 等の複数ファイル出力（#43）におけるコミットマーカー規約**:
      - `.ts` / `.m4s` セグメント群およびサブプレイリストを先にアップロードし、**ジョブ契約の `target_object_key`（マスターマニフェスト `.m3u8`）を必ず最後にアップロード**する。
      - 途中のセグメントのみが存在する不完全状態では `target_object_key` が存在しないため（`404 Not Found`）、再配信時に安全に上書き変換をやり直せる。マスターマニフェストが存在する時点をもって全セグメント出力完了（コミット済み）とみなす。
@@ -145,14 +146,14 @@ Conversion Worker はバリデーション通過かつ Cloud Storage (GCS) 未�
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending : "Ingestion API (Tx-Enqueue)"
-    pending --> processing : "status='processing' (WHERE status='pending')"
-    pending --> ready : "status='ready' (skip時または順序逆転)"
-    pending --> failed : "status='failed' / DLQ自動反映 / Outbox終端失敗"
-    processing --> ready : "status='ready' (WHERE NOT IN terminal)"
-    processing --> failed : "status='failed' / DLQ自動反映"
-    ready --> ready : "遅延 processing / 重複イベントは無視"
-    failed --> failed : "遅延 processing / 重複イベントは無視"
+    [*] --> pending : Ingestion API Tx-EnqueueでINSERT
+    pending --> processing : processing受信かつstatus=pending
+    pending --> ready : ready受信（スキップ時または順序逆転）
+    pending --> failed : failed受信 / DLQ自動反映 / Outbox終端失敗
+    processing --> ready : ready受信（未終端ガード通過）
+    processing --> failed : failed受信 / DLQ自動反映
+    ready --> ready : 遅延processing / 重複イベントは無視
+    failed --> failed : 遅延processing / 重複イベントは無視
     ready --> [*]
     failed --> [*]
 ```
@@ -167,7 +168,7 @@ stateDiagram-v2
 
 #### 順序逆転・重複イベント遷移マトリクス
 
-| 現在の DB 状態 | 受信イベント | DB 更新結果 | Pub/Sub Ack |
+| 現在の DB 状態 | 受信イベント | DB 更新結果 | Cloud Pub/Sub Ack |
 | :--- | :--- | :--- | :--- |
 | `pending` | `processing` | `processing` へ更新 | Ack |
 | `pending` | `ready` / `failed` | 終端状態へ更新（`processing` 未到着・スキップ可） | Ack |
@@ -218,18 +219,19 @@ sequenceDiagram
             Note over PS,DLQ: maxDeliveryAttempts (5回) 到達後
             PS-->>DLQ: Forward poison or exhausted message
             DLQ-->>API: Pull from cosm-conversion-jobs-dlq-ingestion
-            API->>DB: UPDATE object_types SET status='failed' WHERE job_id=:jobId AND status NOT IN ('ready','failed')
+            API->>DB: markTypeFailed UPDATE object_types status=failed (未終端のみ)
             DB-->>API: COMMIT
             API->>DLQ: Ack DLQ message
         end
     end
 ```
 
-#### `ConversionJobDlqPoller` における `jobId` 抽出優先順位
+#### `ConversionJobDlqPoller` における `jobId` 抽出優先順位と Ack 条件
 
-1. **JSON ペイロード解析**: `ConversionJobMessage` 互換 JSON から `jobId` を抽出する。
-2. **`attributes.jobId` フォールバック**: Base64 破損や JSON 破損でペイロード解析に失敗した場合、[ADR 0001](./0001-transactional-outbox-for-pubsub.md) の Outbox リレー（#55）が送信時に付与するメッセージ属性 `attributes["jobId"]` を参照する（UUID 形式バリデーション実施）。
+1. **JSON ペイロード解析**: 他フィールドの型不正等で `ConversionJobMessage` 全体へのマッピングが失敗する部分破損 JSON でも救済できるよう、`JsonNode`（`objectMapper.readTree(...).path("jobId")`）による緩やかなルートフィールド抽出＋UUID 形式バリデーションで `jobId` を取得する。
+2. **`attributes.jobId` フォールバック**: Base64 破損や JSON 構文破損でペイロード解析に失敗した場合、[ADR 0001](./0001-transactional-outbox-for-pubsub.md) の Outbox リレー（#55）が送信時に付与するメッセージ属性 `attributes["jobId"]` を参照する（UUID 形式バリデーション実施）。
 3. **復元不能な Poison メッセージ**: いずれからも `jobId` を取得できない場合は、`messageId`・`attributes`・エラー理由を含む構造化 `ERROR` ログを出力して Ack し、DLQ サブスクリプションでの無限ループを防ぐ。
+4. **DB 更新時の例外処理**: `jobId` を抽出できた場合は `CosmObjectRepository#markTypeFailed`（未終端ガード付き）を実行し、コミット成功後（対象行が既に終端・削除済みで更新件数 `0` の場合を含む）にのみ DLQ メッセージを Ack する。Cloud SQL (PostgreSQL) 一時断等で例外が発生した場合は Ack せず残し、DB 復旧後の再配信で確実に `failed` へ収束させる。
 
 ### 3.6 設定プロパティ・環境変数設計案
 
@@ -242,7 +244,7 @@ sequenceDiagram
 | `WORKER_MODIFY_DEADLINE_TIMEOUT_SECS` | `10` | `modifyAckDeadline` 専用 HTTP タイムアウト（`< renew_interval`） |
 | `WORKER_MAX_LEASE_DURATION_SECS` | `1800` | 1 ジョブの最大処理許容時間（超過時は中断＋Nack） |
 | `WORKER_SHUTDOWN_GRACE_SECS` | `20` | `SIGTERM` 受信時の処理完了待機猶予（GKE 猶予未満） |
-| `WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK` | `5` | ローカルエミュレータ等で DLQ 転送が効かない場合の安全弁（`0` で無効） |
+| `WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK` | `10` | ローカルエミュレータ等で DLQ 転送が効かない場合の安全弁（`> maxDeliveryAttempts` を設定、`0` で無効） |
 
 #### Ingestion API (`services/ingestion-api` / `application.yaml`)
 
@@ -275,15 +277,15 @@ cosm:
 
 ### 4.2 Cloud Storage (GCS) JSON API v1 と `fake-gcs-server` の互換性
 
-- **`uploadType=multipart` を使用し `uploadType=resumable` を避ける**: `GcsJsonStorageClient.java` のコメントにある通り、Docker ネットワーク内の `fake-gcs-server` では `uploadType=resumable` のリダイレクト先ホスト不整合が起きやすいため、メタデータ＋バイナリの同時アップロードは `POST /upload/storage/v1/b/{bucket}/o?uploadType=multipart`（`multipart/related`）を使用する。
-- **JSON API v1 の `"size"` は文字列型**: Cloud Storage (GCS) JSON API のオブジェクトメタデータ応答は `"size": "12345"` のように文字列で返すため、Rust 側デシリアライズで数値型のみを想定してエラーにならないよう文字列/数値パースを実装する。
-- **パスエンコードと欠損メタデータ互換**: `object_key` の `/` は必ず `%2F` へエンコードしてパスパラメータに渡す。既存ファイル等でカスタムメタデータ（`width` / `height`）が欠損している場合でも、nullable として `ready` 再通知が安全に動作するようにする。
+- **`uploadType=multipart` を使用し `uploadType=resumable` を避ける**: `GcsJsonStorageClient.java` のコメントにある通り、Docker ネットワーク内の `fake-gcs-server` では `uploadType=resumable` のリダイレクト先ホスト不整合が起きやすいため、メタデータ＋バイナリの同時アップロードは `POST /upload/storage/v1/b/{bucket}/o?uploadType=multipart`（`multipart/related`、第 1 パート JSON に `name`・`contentType`・`metadata` を指定）を使用する。
+- **カスタム `metadata` 値および JSON API v1 の `"size"` はすべて文字列型**: Cloud Storage (GCS) JSON API v1（および Go 製 `fake-gcs-server` の `map[string]string`）ではカスタム `metadata` の値に JSON 数値を渡すと `400 Bad Request` となるため、`cosmWidth`・`cosmHeight`・`cosmTotalSizeBytes` もすべて文字列（例: `"320"`）として送信する。また、オブジェクトメタデータ応答の `"size": "12345"` も文字列で返るため、Rust 側デシリアライズでは文字列/数値の双方を安全にパースできるようにする。
+- **パスエンコードと欠損メタデータ互換**: `object_key` の `/` は必ず `%2F` へエンコードしてパスパラメータに渡す。`metadata.cosmJobId == job.job_id` が一致するオブジェクトで任意項目（`cosmWidth` / `cosmHeight`）が欠損している場合でも、nullable（`None`）として `ready` 再通知が安全に動作するようにする。
 
 ### 4.3 ローカル Cloud Pub/Sub エミュレータの挙動とフォールバック
 
 - `infra/local/compose.yaml` の `gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.2-emulators` では、`deadLetterPolicy`・`retryPolicy` の一部機能（特に `modifyAckDeadline = 0` 時のサーバー側バックオフ遅延）が本番 Cloud Pub/Sub と完全一致しない場合がある。
 - **短い Nack ジッター / バックオフ**: エミュレータでの即時再配信ホットループを抑止するため、Worker は一時失敗・Poison の Nack 前に短いローカル遅延（例: 数百 ms〜数秒）を設ける。
-- **ローカル安全弁**: 万一エミュレータ環境で `deliveryAttempt` が増え続けても DLQ へ自動転送されない挙動に備え、Worker 側では `deliveryAttempt` が `WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK`（デフォルト `5`）を超過した Poison / 恒久不能メッセージについて、警告ログ出力＋`failed` Publish（可能時）後に Ack するフォールバック安全弁を検討する（本番 GCP 環境での DLQ 転送確認と両立させるため設定で無効化可能とする）。
+- **ローカル安全弁（DLQ 転送との競合防止）**: 万一エミュレータ環境等で `deliveryAttempt` が増え続けても DLQ へ自動転送されない挙動に備え、Worker 側では `WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK > 0` かつ厳密不等号 **`deliveryAttempt > WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK`**（デフォルト `10`、必ずサブスクリプションの `maxDeliveryAttempts=5` より大きい値）を満たした場合のみ発動するフォールバック安全弁を設ける。これにより正常な DLQ 転送（5 回目の Nack で DLQ へ移動）を一切阻害しない。発動時は、(a) パース可能なジョブであれば `failed` イベントの Publish に**成功した場合のみ** Ack し（Publish 失敗時は未終端滞留を防ぐため Ack しない）、(b) パース不能な Poison メッセージであれば構造化 `ERROR` ログを出力して Ack する。
 
 ### 4.4 ハートビート送信と Ack / Nack のレースコンディション
 
@@ -309,4 +311,4 @@ cosm:
 以下の推奨順序で `1 Issue 1 PR` として段階実装する（#59 を先にマージすることで、ローカル DLQ 初期化と `processing` 単調状態遷移が整った状態で #60 の E2E 検証を実施できる）。
 
 1. **#59**: `[Task]: Ingestion API とローカル基盤への変換 processing 単調状態遷移・Cloud Pub/Sub DLQ 自動失敗反映の実装`（`phase:2-media`, Priority `P1`）
-2. **#60**: `[Task]: Conversion Worker の Ack Deadline 自動延長（Lease管理）・GCS 事前べき等スキップ・processing 通知の実装`（`phase:2-media`, Priority `P1`）
+2. **#60**: `[Task]: Conversion Worker の Ack Deadline 自動延長（Lease管理）・Cloud Storage (GCS) 事前べき等スキップ・processing 通知の実装`（`phase:2-media`, Priority `P1`）
