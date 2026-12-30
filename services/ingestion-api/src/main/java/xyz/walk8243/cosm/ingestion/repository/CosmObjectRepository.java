@@ -132,6 +132,18 @@ public class CosmObjectRepository {
 				.optional();
 	}
 
+	public int markTypeProcessing(UUID jobId) {
+		return jdbcClient.sql("""
+						UPDATE object_types
+						SET status = 'processing',
+						    updated_at = NOW()
+						WHERE job_id = :jobId
+						  AND status = 'pending'
+						""")
+				.param("jobId", jobId)
+				.update();
+	}
+
 	public int markTypeReady(
 			UUID jobId,
 			String storageBucket,

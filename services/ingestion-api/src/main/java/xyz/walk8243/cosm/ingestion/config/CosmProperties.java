@@ -31,12 +31,20 @@ public record CosmProperties(
 			String baseUrl,
 			String conversionJobsTopic,
 			String conversionResultsSubscription,
+			String conversionJobsDlqSubscription,
 			ResultsPollerProperties resultsPoller,
+			JobsDlqPollerProperties jobsDlqPoller,
 			OutboxPollerProperties outboxPoller,
 			OutboxCleanupProperties outboxCleanup
 	) {
 
 		public PubSubProperties {
+			if (conversionJobsDlqSubscription == null || conversionJobsDlqSubscription.isBlank()) {
+				conversionJobsDlqSubscription = "cosm-conversion-jobs-dlq-ingestion";
+			}
+			if (jobsDlqPoller == null) {
+				jobsDlqPoller = JobsDlqPollerProperties.defaults();
+			}
 			if (outboxPoller == null) {
 				outboxPoller = OutboxPollerProperties.defaults();
 			}
@@ -52,6 +60,27 @@ public record CosmProperties(
 			long fixedDelayMs,
 			int maxMessages
 	) {
+	}
+
+	public record JobsDlqPollerProperties(
+			boolean enabled,
+			long fixedDelayMs,
+			int maxMessages
+	) {
+
+		public JobsDlqPollerProperties {
+			if (fixedDelayMs <= 0) {
+				throw new IllegalArgumentException("jobsDlqPoller.fixedDelayMs must be positive");
+			}
+			if (maxMessages <= 0) {
+				throw new IllegalArgumentException("jobsDlqPoller.maxMessages must be positive");
+			}
+		}
+
+		public static JobsDlqPollerProperties defaults() {
+			return new JobsDlqPollerProperties(true, 2_000L, 10);
+		}
+
 	}
 
 	public record OutboxPollerProperties(

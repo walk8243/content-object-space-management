@@ -14,7 +14,7 @@ spring:
   task:
     scheduling:
       pool:
-        size: 3
+        size: 4
 
 server:
   shutdown: graceful
@@ -42,10 +42,15 @@ cosm:
     base-url: ${PUBSUB_EMULATOR_HOST:https://pubsub.googleapis.com}
     conversion-jobs-topic: ${PUBSUB_TOPIC_CONVERSION_JOBS:cosm-conversion-jobs}
     conversion-results-subscription: ${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS:cosm-conversion-results-ingestion}
+    conversion-jobs-dlq-subscription: ${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ:cosm-conversion-jobs-dlq-ingestion}
     results-poller:
       enabled: ${COSM_PUBSUB_RESULTS_POLLER_ENABLED:true}
       fixed-delay-ms: ${COSM_PUBSUB_RESULTS_POLLER_DELAY_MS:1000}
-      max-messages: 10
+      max-messages: ${COSM_PUBSUB_RESULTS_POLLER_MAX_MESSAGES:10}
+    jobs-dlq-poller:
+      enabled: ${COSM_PUBSUB_JOBS_DLQ_POLLER_ENABLED:true}
+      fixed-delay-ms: ${COSM_PUBSUB_JOBS_DLQ_POLLER_DELAY_MS:2000}
+      max-messages: ${COSM_PUBSUB_JOBS_DLQ_POLLER_MAX_MESSAGES:10}
     outbox-poller:
       enabled: ${COSM_PUBSUB_OUTBOX_POLLER_ENABLED:true}
       fixed-delay-ms: ${COSM_PUBSUB_OUTBOX_POLLER_DELAY_MS:500}

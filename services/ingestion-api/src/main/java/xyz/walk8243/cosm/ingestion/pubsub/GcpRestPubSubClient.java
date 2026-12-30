@@ -3,6 +3,9 @@ package xyz.walk8243.cosm.ingestion.pubsub;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -117,18 +120,65 @@ public class GcpRestPubSubClient implements PubSubClient {
 		List<ReceivedPubSubMessage> result = new ArrayList<>();
 		for (JsonNode entry : receivedMessages) {
 			String ackId = entry.path("ackId").asString("");
-			JsonNode msgNode = entry.path("message");
-			String messageId = msgNode.path("messageId").asString("");
-			String encodedData = msgNode.path("data").asString("");
 			if (ackId.isBlank()) {
 				continue;
 			}
-			String decodedData = encodedData.isBlank()
-					? ""
-					: new String(Base64.getDecoder().decode(encodedData), StandardCharsets.UTF_8);
-			result.add(new ReceivedPubSubMessage(ackId, messageId, decodedData));
+			JsonNode msgNode = entry.path("message");
+			String messageId = msgNode.path("messageId").asString("");
+			Map<String, String> attributes = extractAttributes(msgNode.path("attributes"));
+			JsonNode dataNode = msgNode.path("data");
+
+			if (dataNode.isMissingNode() || dataNode.isNull()) {
+				result.add(new ReceivedPubSubMessage(ackId, messageId, "", attributes));
+				continue;
+			}
+			if (!dataNode.isString()) {
+				result.add(ReceivedPubSubMessage.decodeFailure(
+						ackId, messageId, attributes, "Invalid message data field: expected Base64 string"));
+				continue;
+			}
+
+			String encodedData = dataNode.asString("");
+			if (encodedData.isEmpty()) {
+				result.add(new ReceivedPubSubMessage(ackId, messageId, "", attributes));
+				continue;
+			}
+
+			try {
+				byte[] rawBytes = Base64.getDecoder().decode(encodedData);
+				// Use strict UTF-8 decoding so corrupted byte sequences are reported instead of silently replaced.
+				String decodedData = StandardCharsets.UTF_8.newDecoder()
+						.onMalformedInput(CodingErrorAction.REPORT)
+						.onUnmappableCharacter(CodingErrorAction.REPORT)
+						.decode(ByteBuffer.wrap(rawBytes))
+						.toString();
+				result.add(new ReceivedPubSubMessage(ackId, messageId, decodedData, attributes));
+			}
+			catch (IllegalArgumentException ex) {
+				result.add(ReceivedPubSubMessage.decodeFailure(
+						ackId, messageId, attributes, "Invalid Base64 payload: " + ex.getMessage()));
+			}
+			catch (CharacterCodingException ex) {
+				result.add(ReceivedPubSubMessage.decodeFailure(
+						ackId, messageId, attributes, "Invalid UTF-8 payload: " + ex.getMessage()));
+			}
 		}
 		return result;
+	}
+
+	private static Map<String, String> extractAttributes(JsonNode attrsNode) {
+		if (!attrsNode.isObject() || attrsNode.isEmpty()) {
+			return Map.of();
+		}
+		Map<String, String> attributes = new LinkedHashMap<>();
+		for (Map.Entry<String, JsonNode> entry : attrsNode.properties()) {
+			String key = entry.getKey();
+			JsonNode valueNode = entry.getValue();
+			if (key != null && !key.isBlank() && valueNode != null && !valueNode.isNull()) {
+				attributes.put(key, valueNode.asString(""));
+			}
+		}
+		return attributes;
 	}
 
 	@Override
