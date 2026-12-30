@@ -8,7 +8,7 @@ COSMは「空間・物体・型」の3階層モデルでメディア資産を最
 
 1. **疎結合なマイクロサービス** : 各コンポーネントを独立させ、スケーリングや障害の影響範囲を最小化する。特に一般ユーザーがアクセスする配信層（Bun Distribution Service）は Read 専用アプリケーションとして分離し、Write 権限を持つ入稿・管理系へ直接触れさせない。
 2. **イベント駆動型（Pullモデル）の非同期処理** : メディア変換という重い処理を Cloud Pub/Sub を介した Pull 型メッセージキューにすることで、ワーカー側の負荷制御（バックプレッシャー）と長時間処理・リトライの安定性を確保する。
-3. **データ一貫性と Write 責務の集約** : メタデータ（Cloud SQL: PostgreSQL）への **Write は Ingestion API に集約** し、実ファイル（Cloud Storage）との整合性を担保する。Conversion Worker および Virus Scan Worker 等の非同期ワーカーは DB へ直接書き込まず、完了・失敗イベントを Cloud Pub/Sub 経由で Ingestion API へ戻す。Distribution Service は Read 専用とする。
+3. **データ一貫性と Write 責務の集約** : メタデータ（Cloud SQL: PostgreSQL）への **Write は Ingestion API に集約** し、実ファイル（Cloud Storage）との整合性を担保する。Ingestion API における DB 保存と Cloud Pub/Sub へのジョブ発行の整合性（Dual Write 対策）には Transactional Outbox パターンを採用する（詳細は [ADR 0001](./docs/adr/0001-transactional-outbox-for-pubsub.md) を参照）。Conversion Worker および Virus Scan Worker 等の非同期ワーカーは DB へ直接書き込まず、完了・失敗イベントを Cloud Pub/Sub 経由で Ingestion API へ戻す。Distribution Service は Read 専用とする。
 4. **ポータビリティと開発効率** : 全コンポーネントをDocker化し、本番（GKE/GCP）と開発環境（Local/Emulator）で同一のロジックが動くようにする。
 5. **3階層（Space/Object/Type）による論理管理と不変パス** : DB の論理構造と Cloud Storage の物理パスを対応させつつ、リネーム耐性と再変換時の競合回避のため物理パスは**不変 ID ベース**（例: `/{space_id}/{object_id}/{type_name}/{job_id}/<filename>`）とする。
 6. **安全な入稿（署名付き URL ＋ 隔離バケット分離）** : 大容量ファイルは署名付き URL を用いて Quarantine（隔離用）バケットへ直接アップロードし、非同期ウイルススキャンを通過したファイルのみ本番（Verified）バケットへ移動する。Distribution Service には本番バケットの Read 権限のみ付与し、未スキャン・感染ファイルの誤配信を構造的に防ぐ。
