@@ -11,6 +11,11 @@ public record CosmProperties(
 		CorsProperties cors
 ) {
 
+	/**
+	 * Minimum lease threshold matching GcpRestPubSubClient connect (5s) + read (15s) timeout.
+	 */
+	public static final long MIN_OUTBOX_LEASE_DURATION_MS = 20_000L;
+
 	public record StorageProperties(
 			String baseUrl,
 			String verifiedBucket
@@ -26,8 +31,20 @@ public record CosmProperties(
 			String baseUrl,
 			String conversionJobsTopic,
 			String conversionResultsSubscription,
-			ResultsPollerProperties resultsPoller
+			ResultsPollerProperties resultsPoller,
+			OutboxPollerProperties outboxPoller,
+			OutboxCleanupProperties outboxCleanup
 	) {
+
+		public PubSubProperties {
+			if (outboxPoller == null) {
+				outboxPoller = OutboxPollerProperties.defaults();
+			}
+			if (outboxCleanup == null) {
+				outboxCleanup = OutboxCleanupProperties.defaults();
+			}
+		}
+
 	}
 
 	public record ResultsPollerProperties(
@@ -35,6 +52,71 @@ public record CosmProperties(
 			long fixedDelayMs,
 			int maxMessages
 	) {
+	}
+
+	public record OutboxPollerProperties(
+			boolean enabled,
+			long fixedDelayMs,
+			int batchSize,
+			long leaseDurationMs,
+			int maxAttempts,
+			long initialBackoffMs,
+			long maxBackoffMs
+	) {
+
+		public OutboxPollerProperties {
+			if (fixedDelayMs <= 0) {
+				throw new IllegalArgumentException("outboxPoller.fixedDelayMs must be positive");
+			}
+			if (batchSize <= 0) {
+				throw new IllegalArgumentException("outboxPoller.batchSize must be positive");
+			}
+			if (leaseDurationMs <= MIN_OUTBOX_LEASE_DURATION_MS) {
+				throw new IllegalArgumentException(
+						"outboxPoller.leaseDurationMs must exceed single HTTP publish timeout ("
+								+ MIN_OUTBOX_LEASE_DURATION_MS + "ms)");
+			}
+			if (maxAttempts < 1) {
+				throw new IllegalArgumentException("outboxPoller.maxAttempts must be at least 1");
+			}
+			if (initialBackoffMs <= 0) {
+				throw new IllegalArgumentException("outboxPoller.initialBackoffMs must be positive");
+			}
+			if (maxBackoffMs < initialBackoffMs) {
+				throw new IllegalArgumentException(
+						"outboxPoller.maxBackoffMs must be greater than or equal to initialBackoffMs");
+			}
+		}
+
+		public static OutboxPollerProperties defaults() {
+			return new OutboxPollerProperties(true, 500L, 20, 60_000L, 10, 1_000L, 60_000L);
+		}
+
+	}
+
+	public record OutboxCleanupProperties(
+			boolean enabled,
+			long fixedDelayMs,
+			long retentionHours,
+			int batchSize
+	) {
+
+		public OutboxCleanupProperties {
+			if (fixedDelayMs <= 0) {
+				throw new IllegalArgumentException("outboxCleanup.fixedDelayMs must be positive");
+			}
+			if (retentionHours <= 0) {
+				throw new IllegalArgumentException("outboxCleanup.retentionHours must be positive");
+			}
+			if (batchSize <= 0) {
+				throw new IllegalArgumentException("outboxCleanup.batchSize must be positive");
+			}
+		}
+
+		public static OutboxCleanupProperties defaults() {
+			return new OutboxCleanupProperties(true, 3_600_000L, 168L, 1000);
+		}
+
 	}
 
 	public record CorsProperties(

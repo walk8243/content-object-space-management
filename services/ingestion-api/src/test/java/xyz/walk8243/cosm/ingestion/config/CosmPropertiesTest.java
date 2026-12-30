@@ -15,4 +15,44 @@ class CosmPropertiesTest {
 		assertThrows(IllegalArgumentException.class, () -> CosmProperties.normalizeBaseUrl("   "));
 	}
 
+	@Test
+	void validatesOutboxPollerLeaseTimeoutAndBounds() {
+		CosmProperties.OutboxPollerProperties defaults = CosmProperties.OutboxPollerProperties.defaults();
+		assertEquals(60_000L, defaults.leaseDurationMs());
+		assertEquals(10, defaults.maxAttempts());
+
+		CosmProperties.OutboxPollerProperties minValid = new CosmProperties.OutboxPollerProperties(
+				true, 100L, 1, CosmProperties.MIN_OUTBOX_LEASE_DURATION_MS + 1L, 1, 500L, 500L);
+		assertEquals(20_001L, minValid.leaseDurationMs());
+
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxPollerProperties(
+				true, 500L, 20, CosmProperties.MIN_OUTBOX_LEASE_DURATION_MS, 10, 1_000L, 60_000L));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxPollerProperties(
+				true, 500L, 20, 10_000L, 10, 1_000L, 60_000L));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxPollerProperties(
+				true, 0L, 20, 60_000L, 10, 1_000L, 60_000L));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxPollerProperties(
+				true, 500L, 0, 60_000L, 10, 1_000L, 60_000L));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxPollerProperties(
+				true, 500L, 20, 60_000L, 0, 1_000L, 60_000L));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxPollerProperties(
+				true, 500L, 20, 60_000L, 10, 0L, 60_000L));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxPollerProperties(
+				true, 500L, 20, 60_000L, 10, 5_000L, 4_999L));
+	}
+
+	@Test
+	void validatesOutboxCleanupBounds() {
+		CosmProperties.OutboxCleanupProperties defaults = CosmProperties.OutboxCleanupProperties.defaults();
+		assertEquals(168L, defaults.retentionHours());
+		assertEquals(1000, defaults.batchSize());
+
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxCleanupProperties(
+				true, 0L, 168L, 1000));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxCleanupProperties(
+				true, 3_600_000L, 0L, 1000));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.OutboxCleanupProperties(
+				true, 3_600_000L, 168L, 0));
+	}
+
 }
