@@ -11,7 +11,7 @@ COSMは「空間・物体・型」の3階層モデルでメディア資産を最
 3. **データ一貫性と Write 責務の集約** : メタデータ（Cloud SQL: PostgreSQL）への **Write は Ingestion API に集約** し、実ファイル（Cloud Storage）との整合性を担保する。Ingestion API における DB 保存と Cloud Pub/Sub へのジョブ発行の整合性（Dual Write 対策）には Transactional Outbox パターンを採用する（詳細は [ADR 0001](./docs/adr/0001-transactional-outbox-for-pubsub.md) を参照）。Conversion Worker および Virus Scan Worker 等の非同期ワーカーは DB へ直接書き込まず、完了・失敗イベントを Cloud Pub/Sub 経由で Ingestion API へ戻す。Distribution Service は Read 専用とする。
 4. **ポータビリティと開発効率** : 全コンポーネントをDocker化し、本番（GKE/GCP）と開発環境（Local/Emulator）で同一のロジックが動くようにする。
 5. **3階層（Space/Object/Type）による論理管理と不変パス** : DB の論理構造と Cloud Storage の物理パスを対応させつつ、リネーム耐性と再変換時の競合回避のため物理パスは**不変 ID ベース**（例: `/{space_id}/{object_id}/{type_name}/{job_id}/<filename>`）とする。
-6. **安全な入稿（署名付き URL ＋ 隔離バケット分離）** : 大容量ファイルは署名付き URL を用いて Quarantine（隔離用）バケットへ直接アップロードし、非同期ウイルススキャンを通過したファイルのみ本番（Verified）バケットへ移動する。Distribution Service には本番バケットの Read 権限のみ付与し、未スキャン・感染ファイルの誤配信を構造的に防ぐ。
+6. **安全な入稿（署名付き URL ＋ 隔離バケット分離）** : 大容量ファイルは署名付き URL を用いて Quarantine（隔離用）バケットへ直接アップロードし、非同期ウイルススキャンを通過したファイルのみ本番（Verified）バケットへ移動する。Distribution Service には本番バケットの Read 権限のみ付与し、未スキャン・感染ファイルの誤配信を構造的に防ぐ（詳細は [ADR 0003](./docs/adr/0003-signed-url-quarantine-virus-scan.md) を参照）。
 
 ## コンポーネント
 
@@ -21,7 +21,7 @@ COSMは「空間・物体・型」の3階層モデルでメディア資産を最
 |---|---|---|
 |Web UI|Next.js|ユーザー/管理者向け画面。ファイルのアップロード指示、管理、変換リクエスト。|
 |Ingestion API|Spring Boot|システムの司令塔（唯一の DB Write 窓口）。メタデータ管理、Quarantine バケット向け署名付き URL 発行、Virus Scan Worker / Conversion Worker からの結果イベント受信・DB 反映、変換ジョブの Cloud Pub/Sub 発行。|
-|Virus Scan Worker|ClamAV 等 (Container)|非同期ウイルススキャン。Quarantine バケットのオブジェクト作成イベントを契機にスキャンし、Clean なら本番（Verified）バケットへ移動・Quarantine から削除、Infected なら隔離/削除し、結果イベントを Cloud Pub/Sub へ Publish（DB 直接書き込みなし）。|
+|Virus Scan Worker|Rust + ClamAV (`clamd`)|非同期ウイルススキャン。Quarantine バケットのオブジェクト作成イベントを契機に実機 `clamd`（`INSTREAM`）でスキャンし、Clean なら本番（Verified）バケットへ移動・Quarantine から削除、Infected なら Quarantine から即時削除し、結果イベントを Cloud Pub/Sub へ Publish（DB 直接書き込みなし）。|
 |Conversion Worker|Rust|高性能変換エンジン。Cloud Pub/Sub からジョブを Pull し、本番（Verified）バケットから取得・FFmpeg 等で変換・再アップロードしたうえで、結果イベントを Cloud Pub/Sub へ Publish（DB 直接書き込みなし）。|
 |Distribution Service|Bun (TypeScript)|一般ユーザー向けの Read 専用コンテンツ配信プロキシ。認証・認可チェックと本番（Verified）バケットからのセキュアな配信を担当（本番バケットの Read 権限のみ保持）。※本番外部公開時は前段に CDN（Cloud CDN 等）を配置する想定（開発スコープ外）。|
 |Metadata Store|Cloud SQL (PostgreSQL)|空間・物体・型・変換ジョブのリレーション、および各ファイルのメタデータ（JSONB形式）の永続化。|
@@ -88,7 +88,7 @@ graph TD
 |階層|単位|主な役割|状態管理|
 |---|---|---|---|
 |空間 (Space)|チーム / プロジェクト|権限管理、クォータ制限、配信設定の分離。|設定・クォータ状態|
-|物体 (Object)|アセット ID|「ある一つの動画」や「ある一つの写真」という概念。論理的な一塊。|ライフサイクル状態（例: `active` / `archived` / `deleted`）|
+|物体 (Object)|アセット ID|「ある一つの動画」や「ある一つの写真」という概念。論理的な一塊。|ライフサイクル状態（例: `quarantined` / `active` / `rejected` / `archived` / `deleted`）|
 |型 (Type)|ファイル実体|original, hls_720p, thumbnail_png など、用途別の変換済みファイル。|型・変換ジョブごとの変換ステータス（`pending` / `processing` / `ready` / `failed`）|
 
 - 1 つの Object に対して複数の Type が紐づき、Type や再変換ジョブごとに個別のステータスを持つため、「サムネイルは完了したが 720p は失敗」のような部分成功状態を正確に表現できます。
@@ -99,12 +99,12 @@ graph TD
 
 「遅延実行」と「任意のタイミングでの実行」、および安全な入稿を実現するため、Event-Driven Architecture を採用します。
 
-> **注記**: 署名付き URL・隔離バケット・非同期ウイルスチェック構成は **Phase 2（`phase:2-media`）** で導入予定です（Phase 1 は最小 E2E 疎通を優先）。
+> **注記**: 署名付き URL・隔離バケット・非同期ウイルスチェック構成は **Phase 2（`phase:2-media`）** で導入予定です（Phase 1 は最小 E2E 疎通を優先。詳細設計は [ADR 0003](./docs/adr/0003-signed-url-quarantine-virus-scan.md) を参照）。
 
-1. **入稿申請＆直接アップロード**: Ingestion API (Spring Boot) が `Object`（例: `status=active`）と対象の `Type` / ジョブ（`status=pending`）を Cloud SQL へ保存し、Quarantine（隔離用）バケット向けの署名付き URL を発行。Web UI から Quarantine バケットへファイルを直接 PUT します（大容量バイナリで API を圧迫させない）。
-2. **非同期ウイルスチェック (Virus Scan Worker)**: Quarantine バケットのオブジェクト作成イベント（GCS Pub/Sub 通知 / Eventarc 等）を契機に ClamAV 等でスキャン。
+1. **入稿申請＆直接アップロード**: Ingestion API (Spring Boot) が `Object`（`status=quarantined`）と対象の `Type` / ジョブ（`status=pending`）を Cloud SQL (PostgreSQL) へ保存し、Quarantine（隔離用）バケット向けの署名付き URL を発行。Web UI から Quarantine バケットへファイルを直接 PUT します（大容量バイナリで API を圧迫させない）。
+2. **非同期ウイルスチェック (Virus Scan Worker)**: Quarantine バケットのオブジェクト作成イベント（Cloud Storage (GCS) の Cloud Pub/Sub 通知 `OBJECT_FINALIZE`）を契機に Rust 製ワーカーが実機 ClamAV（`clamd`）でスキャン。
    - **Clean の場合**: 本番（Verified）バケットへ移動して Quarantine から削除し、スキャン完了イベントを Cloud Pub/Sub へ Publish。
-   - **Infected の場合**: Quarantine 上で隔離または削除し、感染検出イベントを Cloud Pub/Sub へ Publish。
+   - **Infected の場合**: Quarantine から即時削除し、感染検出イベントを Cloud Pub/Sub へ Publish（`Object` は `status=rejected` となり非公開化）。
 3. **状態反映＆変換ジョブ発行 (Ingestion API)**: Cloud Pub/Sub からスキャン結果イベントを受信して DB を更新。Clean の場合のみ、変換要求イベントを Cloud Pub/Sub へ Publish します。
 4. **変換実行 (Rust Worker)**: Cloud Pub/Sub の Pull 型サブスクリプションからジョブを取得。本番（Verified）バケットから素材をダウンロードして変換し、不変 ID パス（`/{space_id}/{object_id}/{type_name}/{job_id}/...`）へ再アップロードします。完了・失敗時は DB を直接更新せず、結果イベントを Cloud Pub/Sub へ Publish します。
 5. **変換結果反映 (Ingestion API)**: Cloud Pub/Sub から結果イベントを受信し、対象の `Type` / 変換ジョブのステータスを `ready` または `failed` に更新します。
