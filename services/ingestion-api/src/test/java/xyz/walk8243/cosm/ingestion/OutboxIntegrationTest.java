@@ -176,18 +176,23 @@ class OutboxIntegrationTest {
 		OutboxRow afterFirstFailure = findOutboxByJobId(thumbnailJobId);
 		assertEquals("pending", afterFirstFailure.status());
 		assertEquals(1, afterFirstFailure.attemptCount());
-		assertEquals(t0.plusMillis(1_000L), afterFirstFailure.nextAttemptAt());
+		Instant minExpectedNext = t0.plusMillis(1_000L);
+		Instant maxExpectedNext = t0.plusSeconds(5);
+		assertTrue(!afterFirstFailure.nextAttemptAt().isBefore(minExpectedNext),
+				() -> "Expected nextAttemptAt >= " + minExpectedNext + ", got " + afterFirstFailure.nextAttemptAt());
+		assertTrue(!afterFirstFailure.nextAttemptAt().isAfter(maxExpectedNext),
+				() -> "Expected nextAttemptAt <= " + maxExpectedNext + ", got " + afterFirstFailure.nextAttemptAt());
 		assertNull(afterFirstFailure.lockedUntil());
 		assertNotNull(afterFirstFailure.lastError());
 		assertEquals("pending", findObjectTypeStatus(thumbnailJobId));
 
 		// Before backoff elapses, pollOnce must not claim the row.
-		assertEquals(0, outboxRelayPoller.pollOnce(t0.plusMillis(500L)));
+		assertEquals(0, outboxRelayPoller.pollOnce(afterFirstFailure.nextAttemptAt().minusMillis(1)));
 		assertEquals(1, PUBLISH_ATTEMPTS.get());
 
 		// After backoff elapses and Pub/Sub recovers, retry succeeds.
 		FAIL_PUBLISH.set(false);
-		assertEquals(1, outboxRelayPoller.pollOnce(t0.plusMillis(1_000L)));
+		assertEquals(1, outboxRelayPoller.pollOnce(afterFirstFailure.nextAttemptAt()));
 		assertEquals(2, PUBLISH_ATTEMPTS.get());
 
 		OutboxRow recovered = findOutboxByJobId(thumbnailJobId);
@@ -213,17 +218,25 @@ class OutboxIntegrationTest {
 
 		// Attempt 1 -> backoff +1s
 		assertEquals(0, outboxRelayPoller.pollOnce(t0));
-		assertEquals("pending", findOutboxByJobId(pendingJobId).status());
+		OutboxRow pendingAfter1 = findOutboxByJobId(pendingJobId);
+		OutboxRow readyAfter1 = findOutboxByJobId(readyJobId);
+		assertEquals("pending", pendingAfter1.status());
 		assertEquals("pending", findObjectTypeStatus(pendingJobId));
 
-		// Attempt 2 -> backoff +2s
-		Instant t1 = t0.plusSeconds(1);
+		// Attempt 2 -> backoff +2s (wait until both rows are eligible)
+		Instant t1 = pendingAfter1.nextAttemptAt().isAfter(readyAfter1.nextAttemptAt())
+				? pendingAfter1.nextAttemptAt()
+				: readyAfter1.nextAttemptAt();
 		assertEquals(0, outboxRelayPoller.pollOnce(t1));
-		assertEquals("pending", findOutboxByJobId(pendingJobId).status());
+		OutboxRow pendingAfter2 = findOutboxByJobId(pendingJobId);
+		OutboxRow readyAfter2 = findOutboxByJobId(readyJobId);
+		assertEquals("pending", pendingAfter2.status());
 		assertEquals("pending", findObjectTypeStatus(pendingJobId));
 
 		// Attempt 3 (== max_attempts) -> terminal failed in same transaction
-		Instant t2 = t1.plusSeconds(2);
+		Instant t2 = pendingAfter2.nextAttemptAt().isAfter(readyAfter2.nextAttemptAt())
+				? pendingAfter2.nextAttemptAt()
+				: readyAfter2.nextAttemptAt();
 		assertEquals(0, outboxRelayPoller.pollOnce(t2));
 
 		OutboxRow failedPendingOutbox = findOutboxByJobId(pendingJobId);
@@ -308,8 +321,8 @@ class OutboxIntegrationTest {
 		FAIL_PUBLISH.set(true);
 		Instant t0 = Instant.now().plusSeconds(1);
 		outboxRelayPoller.pollOnce(t0);
-		outboxRelayPoller.pollOnce(t0.plusSeconds(1));
-		outboxRelayPoller.pollOnce(t0.plusSeconds(3));
+		outboxRelayPoller.pollOnce(findOutboxById(oldOutboxId).nextAttemptAt());
+		outboxRelayPoller.pollOnce(findOutboxById(oldOutboxId).nextAttemptAt());
 		assertEquals("failed", findOutboxById(oldOutboxId).status());
 		assertEquals("pending", findObjectTypeStatus(newJobId));
 

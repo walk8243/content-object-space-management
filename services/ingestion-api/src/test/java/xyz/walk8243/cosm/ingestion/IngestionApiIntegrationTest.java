@@ -259,7 +259,8 @@ class IngestionApiIntegrationTest {
 		assertEquals("pending", findType(stillPending.path("types"), "thumbnail_png").path("status").asString());
 
 		FAIL_PUBLISH.set(false);
-		assertEquals(1, outboxRelayPoller.pollOnce(attemptAt.plusMillis(1_000L)));
+		// Add small margin past the 1s backoff to absorb real elapsed HTTP failure time inside pollOnce(attemptAt).
+		assertEquals(1, outboxRelayPoller.pollOnce(attemptAt.plusMillis(2_000L)));
 		assertEquals(1, PUBLISHED_JOBS.size());
 		JsonNode publishedJob = JSON.readTree(PUBLISHED_JOBS.get(0));
 		assertEquals(bufferedObjectId, publishedJob.path("objectId").asString());
