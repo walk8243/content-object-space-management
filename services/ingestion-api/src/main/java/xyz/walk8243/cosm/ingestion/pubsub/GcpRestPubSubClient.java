@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.MediaType;
@@ -20,6 +21,10 @@ import xyz.walk8243.cosm.ingestion.config.CosmProperties;
 @Component
 public class GcpRestPubSubClient implements PubSubClient {
 
+	public static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
+	public static final Duration READ_TIMEOUT = Duration.ofSeconds(15);
+	public static final long MAX_PUBLISH_DURATION_MS = CONNECT_TIMEOUT.toMillis() + READ_TIMEOUT.toMillis();
+
 	private final String baseUrl;
 	private final String projectId;
 	private final ObjectMapper objectMapper;
@@ -30,10 +35,10 @@ public class GcpRestPubSubClient implements PubSubClient {
 		this.projectId = properties.gcpProjectId();
 		this.objectMapper = objectMapper;
 		HttpClient httpClient = HttpClient.newBuilder()
-				.connectTimeout(Duration.ofSeconds(5))
+				.connectTimeout(CONNECT_TIMEOUT)
 				.build();
 		JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(httpClient);
-		requestFactory.setReadTimeout(Duration.ofSeconds(15));
+		requestFactory.setReadTimeout(READ_TIMEOUT);
 		this.restClient = RestClient.builder()
 				.requestFactory(requestFactory)
 				.build();
@@ -41,12 +46,36 @@ public class GcpRestPubSubClient implements PubSubClient {
 
 	@Override
 	public void publishJson(String topic, Object payload) {
-		byte[] jsonBytes = objectMapper.writeValueAsBytes(payload);
-		String base64Data = Base64.getEncoder().encodeToString(jsonBytes);
+		publishRawJson(topic, objectMapper.writeValueAsString(payload), Map.of());
+	}
+
+	@Override
+	public void publishRawJson(String topic, String rawJsonPayload, Map<String, String> attributes) {
+		if (rawJsonPayload == null) {
+			throw new IllegalArgumentException("rawJsonPayload must not be null");
+		}
+		// Encode raw UTF-8 JSON directly to avoid double-encoding JSONB strings retrieved from PostgreSQL.
+		String base64Data = Base64.getEncoder().encodeToString(rawJsonPayload.getBytes(StandardCharsets.UTF_8));
+		Map<String, Object> message = new LinkedHashMap<>();
+		message.put("data", base64Data);
+
+		if (attributes != null && !attributes.isEmpty()) {
+			Map<String, String> sanitized = new LinkedHashMap<>();
+			for (Map.Entry<String, String> entry : attributes.entrySet()) {
+				String key = entry.getKey();
+				String value = entry.getValue();
+				if (key != null && !key.isBlank() && value != null) {
+					sanitized.put(key, value);
+				}
+			}
+			if (!sanitized.isEmpty()) {
+				message.put("attributes", sanitized);
+			}
+		}
+
 		URI uri = URI.create(baseUrl + "/v1/projects/" + encodePathSegment(projectId)
 				+ "/topics/" + encodePathSegment(topic) + ":publish");
-		String requestBody = objectMapper.writeValueAsString(
-				Map.of("messages", List.of(Map.of("data", base64Data))));
+		String requestBody = objectMapper.writeValueAsString(Map.of("messages", List.of(message)));
 
 		restClient.post()
 				.uri(uri)

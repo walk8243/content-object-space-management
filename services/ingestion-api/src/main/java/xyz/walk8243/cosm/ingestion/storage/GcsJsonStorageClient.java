@@ -8,6 +8,7 @@ import java.time.Duration;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import xyz.walk8243.cosm.ingestion.config.CosmProperties;
 
@@ -46,6 +47,23 @@ public class GcsJsonStorageClient implements StorageClient {
 				.body(content)
 				.retrieve()
 				.toBodilessEntity();
+	}
+
+	@Override
+	public void deleteObject(String bucket, String objectKey) {
+		String encodedBucket = encodeQueryComponent(bucket);
+		String encodedKey = encodeQueryComponent(objectKey);
+		URI uri = URI.create(baseUrl + "/storage/v1/b/" + encodedBucket + "/o/" + encodedKey);
+
+		try {
+			restClient.delete()
+					.uri(uri)
+					.retrieve()
+					.toBodilessEntity();
+		}
+		catch (HttpClientErrorException.NotFound ignored) {
+			// Treat already-absent objects as deleted for idempotent compensation.
+		}
 	}
 
 	private static String encodeQueryComponent(String value) {

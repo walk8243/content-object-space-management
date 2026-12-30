@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -27,7 +28,9 @@ class ConversionResultPollerTest {
 						"http://127.0.0.1:8085",
 						"cosm-conversion-jobs",
 						"cosm-conversion-results-ingestion",
-						new CosmProperties.ResultsPollerProperties(true, 1000L, 10)
+						new CosmProperties.ResultsPollerProperties(true, 1000L, 10),
+						CosmProperties.OutboxPollerProperties.defaults(),
+						CosmProperties.OutboxCleanupProperties.defaults()
 				),
 				new CosmProperties.CorsProperties("http://localhost:3000")
 		);
@@ -42,6 +45,10 @@ class ConversionResultPollerTest {
 		PubSubClient pubSubClient = new PubSubClient() {
 			@Override
 			public void publishJson(String topic, Object payload) {
+			}
+
+			@Override
+			public void publishRawJson(String topic, String rawJsonPayload, Map<String, String> attributes) {
 			}
 
 			@Override
@@ -105,6 +112,10 @@ class ConversionResultPollerTest {
 		PubSubClient pubSubClient = new PubSubClient() {
 			@Override
 			public void publishJson(String topic, Object payload) {
+			}
+
+			@Override
+			public void publishRawJson(String topic, String rawJsonPayload, Map<String, String> attributes) {
 			}
 
 			@Override
