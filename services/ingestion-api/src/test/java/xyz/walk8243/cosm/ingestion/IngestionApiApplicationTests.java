@@ -21,7 +21,11 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 @Testcontainers
 @SpringBootTest(
 		webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-		properties = "cosm.pubsub.results-poller.enabled=false"
+		properties = {
+				"cosm.pubsub.results-poller.enabled=false",
+				"cosm.pubsub.outbox-poller.enabled=false",
+				"cosm.pubsub.outbox-cleanup.enabled=false"
+		}
 )
 class IngestionApiApplicationTests {
 

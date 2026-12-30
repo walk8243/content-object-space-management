@@ -16,6 +16,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -39,11 +40,19 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 import xyz.walk8243.cosm.ingestion.pubsub.ConversionResultPoller;
+import xyz.walk8243.cosm.ingestion.pubsub.OutboxRelayPoller;
 
 @Testcontainers
 @SpringBootTest(
 		webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-		properties = "cosm.pubsub.results-poller.enabled=false"
+		properties = {
+				"cosm.pubsub.results-poller.enabled=false",
+				"cosm.pubsub.outbox-poller.enabled=false",
+				"cosm.pubsub.outbox-cleanup.enabled=false",
+				"cosm.pubsub.outbox-poller.initial-backoff-ms=1000",
+				"cosm.pubsub.outbox-poller.max-backoff-ms=10000",
+				"cosm.pubsub.outbox-poller.max-attempts=3"
+		}
 )
 class IngestionApiIntegrationTest {
 
@@ -80,6 +89,9 @@ class IngestionApiIntegrationTest {
 
 	@Autowired
 	private ConversionResultPoller resultPoller;
+
+	@Autowired
+	private OutboxRelayPoller outboxRelayPoller;
 
 	@DynamicPropertySource
 	static void registerProperties(DynamicPropertyRegistry registry) {
@@ -141,8 +153,11 @@ class IngestionApiIntegrationTest {
 		assertEquals(expectedOriginalKey, original.path("storageObjectKey").asString());
 		assertArrayEquals(MINIMAL_PNG, STORED_OBJECTS.get(expectedOriginalKey));
 
+		assertEquals(0, PUBLISHED_JOBS.size(), "Upload request must enqueue to outbox instead of publishing synchronously");
+		assertEquals(1, outboxRelayPoller.pollOnce());
 		assertEquals(1, PUBLISHED_JOBS.size());
 		JsonNode job = JSON.readTree(PUBLISHED_JOBS.get(0));
+		assertTrue(job.isObject(), "Published outbox payload must not be double-encoded");
 		String thumbnailJobId = thumbnail.path("jobId").asString();
 		assertEquals(thumbnailJobId, job.path("jobId").asString());
 		assertEquals(DEFAULT_SPACE_ID.toString(), job.path("spaceId").asString());
@@ -187,6 +202,7 @@ class IngestionApiIntegrationTest {
 		// JPEG & WebP uploads + failed conversion result path
 		uploadMultipart(DEFAULT_SPACE_ID, "photo.jpg", "image/jpeg", MINIMAL_JPEG, 201);
 		JsonNode webpCreated = uploadMultipart(DEFAULT_SPACE_ID, "pic.webp", "image/webp", MINIMAL_WEBP, 201);
+		assertEquals(2, outboxRelayPoller.pollOnce());
 		String webpObjectId = webpCreated.path("id").asString();
 		String webpJobId = findType(webpCreated.path("types"), "thumbnail_png").path("jobId").asString();
 
@@ -219,7 +235,7 @@ class IngestionApiIntegrationTest {
 	}
 
 	@Test
-	void rejectsInvalidUploadsAndMarksThumbnailFailedOnPublishError() throws Exception {
+	void rejectsInvalidUploadsAndBuffersOutboxDuringTransientPublishOutage() throws Exception {
 		uploadMultipart(DEFAULT_SPACE_ID, "empty.png", "image/png", new byte[0], 400);
 		uploadMultipart(DEFAULT_SPACE_ID, "fake.png", "image/png", "not-a-png".getBytes(StandardCharsets.UTF_8), 415);
 
@@ -230,26 +246,25 @@ class IngestionApiIntegrationTest {
 		UUID unknownSpace = UUID.fromString("99999999-9999-9999-9999-999999999999");
 		uploadMultipart(unknownSpace, "sample.png", "image/png", MINIMAL_PNG, 404);
 
-		// When Pub/Sub publish fails, API returns 502 and thumbnail_png transitions to failed.
+		// When Pub/Sub publish fails transiently, upload still returns 201 and the outbox retries after recovery.
 		FAIL_PUBLISH.set(true);
-		uploadMultipart(DEFAULT_SPACE_ID, "pubfail.png", "image/png", MINIMAL_PNG, 502);
+		JsonNode bufferedCreated = uploadMultipart(DEFAULT_SPACE_ID, "pubretry.png", "image/png", MINIMAL_PNG, 201);
+		String bufferedObjectId = bufferedCreated.path("id").asString();
+		assertEquals("pending", findType(bufferedCreated.path("types"), "thumbnail_png").path("status").asString());
+		assertNull(findType(bufferedCreated.path("types"), "missing_type"));
 
-		JsonNode list = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects");
-		JsonNode pubFailObj = null;
-		for (JsonNode obj : list) {
-			if ("pubfail.png".equals(obj.path("name").asString())) {
-				pubFailObj = obj;
-				break;
-			}
-		}
-		assertNotNull(pubFailObj);
-		JsonNode thumb = findType(pubFailObj.path("types"), "thumbnail_png");
-		assertEquals("failed", thumb.path("status").asString());
-		assertNotNull(thumb.path("errorMessage").asString());
-		assertNull(findType(pubFailObj.path("types"), "missing_type"));
+		Instant attemptAt = Instant.now().plusSeconds(1);
+		assertEquals(0, outboxRelayPoller.pollOnce(attemptAt));
+		JsonNode stillPending = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + bufferedObjectId);
+		assertEquals("pending", findType(stillPending.path("types"), "thumbnail_png").path("status").asString());
+
+		FAIL_PUBLISH.set(false);
+		assertEquals(1, outboxRelayPoller.pollOnce(attemptAt.plusMillis(1_000L)));
+		assertEquals(1, PUBLISHED_JOBS.size());
+		JsonNode publishedJob = JSON.readTree(PUBLISHED_JOBS.get(0));
+		assertEquals(bufferedObjectId, publishedJob.path("objectId").asString());
 
 		// When Cloud Storage upload fails, API returns 502 and does not create an orphan DB record.
-		FAIL_PUBLISH.set(false);
 		FAIL_STORAGE.set(true);
 		JsonNode storageErr = uploadMultipart(DEFAULT_SPACE_ID, "storagefail.png", "image/png", MINIMAL_PNG, 502);
 		assertEquals("storage_upload_failed", storageErr.path("error").asString());

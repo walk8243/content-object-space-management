@@ -13,12 +13,14 @@ Spring Boot 4.2.1 / Java 25 (LTS) / Gradle（Kotlin DSL + Wrapper）で構築し
 | メソッド | パス | 説明 |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/spaces` | Space 一覧取得（初期シード `00000000-0000-0000-0000-000000000001` を含む） |
-| `POST` | `/api/v1/spaces/{spaceId}/objects` | 画像マルチパートアップロード（`file` フィールド、JPEG/PNG/WebP、上限 10MB）。Verified バケットの不変 ID パス `{space_id}/{object_id}/original/{job_id}/{filename}` へ保存、DB 登録（`Object=active`, `original=ready`, `thumbnail_png=pending`）、`cosm-conversion-jobs` へジョブ Publish（`201 Created`） |
+| `POST` | `/api/v1/spaces/{spaceId}/objects` | 画像マルチパートアップロード（`file` フィールド、JPEG/PNG/WebP、上限 10MB）。Verified バケットの不変 ID パス `{space_id}/{object_id}/original/{job_id}/{filename}` へ保存し、単一 DB トランザクションで `objects` / `object_types`（`original=ready`, `thumbnail_png=pending`）および `outbox_events`（`status=pending`）を記録して `201 Created` を返却。変換ジョブはバックグラウンドの Outbox リレーが Cloud Pub/Sub（`cosm-conversion-jobs`）へ非同期 Publish します（DB トランザクション失敗時は Cloud Storage の元画像をベストエフォートで補償削除） |
 | `GET` | `/api/v1/spaces/{spaceId}/objects` | Space 内の Object 一覧（紐づく `types` 配列込み、`created_at DESC`） |
 | `GET` | `/api/v1/spaces/{spaceId}/objects/{objectId}` | Object 詳細（紐づく `types` 配列込み） |
 | `GET` | `/actuator/health` / `/liveness` / `/readiness` | ヘルスチェック（Actuator の Web 公開は `health` のみ） |
 
-非同期結果受信:
+非同期ジョブ発行・結果受信:
+- Outbox リレーポーラーが `outbox_events` テーブルから `FOR UPDATE SKIP LOCKED` とリース期限（`locked_until`）・`attempt_count` フェンシング制御で未送信/期限切れイベントを取得し、DB トランザクション外で `cosm-conversion-jobs` Topic へ Publish（Raw JSON + `attributes`、二重エンコード回避）します。一時失敗時は指数バックオフで再試行し、最大試行回数（`max-attempts`）超過時は同一トランザクション内で `outbox_events` と対象 `object_types`（終端状態ガード付き）を `failed` へ遷移させます。
+- Outbox クリーンアップスケジューラが保持期間（`retention-hours`）を超過した `published` レコードを CTE + `FOR UPDATE SKIP LOCKED` で定期バッチ削除します（`failed` は調査証跡として保持）。
 - バックグラウンドポーラーが Cloud Pub/Sub の `cosm-conversion-results-ingestion` Subscription から変換結果イベントを Pull し、対象 `job_id` の `object_types` を `ready` / `failed` にべき等更新して Acknowledge します。
 
 ## 環境変数
@@ -35,7 +37,18 @@ Spring Boot 4.2.1 / Java 25 (LTS) / Gradle（Kotlin DSL + Wrapper）で構築し
 | `PUBSUB_TOPIC_CONVERSION_JOBS` | `cosm-conversion-jobs` | 変換ジョブ要求 Topic 名 |
 | `PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS` | `cosm-conversion-results-ingestion` | 変換結果通知 Subscription 名 |
 | `COSM_PUBSUB_RESULTS_POLLER_ENABLED` | `true` | 結果イベント Pull ポーラー有効/無効 |
-| `COSM_PUBSUB_RESULTS_POLLER_DELAY_MS` | `1000` | ポーリング間隔（ミリ秒） |
+| `COSM_PUBSUB_RESULTS_POLLER_DELAY_MS` | `1000` | 結果イベントポーリング間隔（ミリ秒） |
+| `COSM_PUBSUB_OUTBOX_POLLER_ENABLED` | `true` | Outbox リレーポーラー有効/無効 |
+| `COSM_PUBSUB_OUTBOX_POLLER_DELAY_MS` | `500` | Outbox リレーポーリング間隔（ミリ秒） |
+| `COSM_PUBSUB_OUTBOX_POLLER_BATCH_SIZE` | `20` | 1 回の Claim で取得する最大件数 |
+| `COSM_PUBSUB_OUTBOX_LEASE_DURATION_MS` | `60000` | Claim リース期限（ミリ秒、単一 HTTP タイムアウト 20,000ms 超が必須） |
+| `COSM_PUBSUB_OUTBOX_MAX_ATTEMPTS` | `10` | Publish 最大試行回数 |
+| `COSM_PUBSUB_OUTBOX_INITIAL_BACKOFF_MS` | `1000` | 再試行初回バックオフ間隔（ミリ秒） |
+| `COSM_PUBSUB_OUTBOX_MAX_BACKOFF_MS` | `60000` | 再試行最大バックオフ間隔（ミリ秒） |
+| `COSM_PUBSUB_OUTBOX_CLEANUP_ENABLED` | `true` | 送信済み Outbox クリーンアップ有効/無効 |
+| `COSM_PUBSUB_OUTBOX_CLEANUP_DELAY_MS` | `3600000` | クリーンアップ実行間隔（ミリ秒） |
+| `COSM_PUBSUB_OUTBOX_RETENTION_HOURS` | `168` | 送信済み（`published`）レコード保持時間（時間） |
+| `COSM_PUBSUB_OUTBOX_CLEANUP_BATCH_SIZE` | `1000` | クリーンアップ 1 回あたりの最大削除件数 |
 | `COSM_CORS_ALLOWED_ORIGINS` | `http://localhost:3000` | Web UI 連携向け CORS 許可オリジン（カンマ区切り） |
 
 ## ローカル開発・テスト
@@ -73,7 +86,7 @@ docker stop cosm-ingestion-api-test
 
 ## 設定メモ
 
-- DB スキーマは Flyway（`src/main/resources/db/migration/V1__init_cosm_schema.sql`）で起動時に自動適用されます。
+- DB スキーマは Flyway（`src/main/resources/db/migration/V1__init_cosm_schema.sql`, `V2__create_outbox_events.sql`）で起動時に自動適用されます。
 - Actuator の Web 公開は `health` のみに限定し、GKE プローブ向けに `management.endpoint.health.probes.enabled: true` を有効化しています。
 - Cloud Storage へのアップロードは、`fake-gcs-server` のリダイレクトホスト不整合を避けるため JSON API v1 Simple Media Upload（`uploadType=media`）を使用します。
 - 実行可能 JAR を一意に出力するため、`plain.jar` の生成は無効化（`tasks.named<Jar>("jar") { enabled = false }`）しています。

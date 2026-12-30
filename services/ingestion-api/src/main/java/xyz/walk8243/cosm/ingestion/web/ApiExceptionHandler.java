@@ -10,7 +10,6 @@ import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import xyz.walk8243.cosm.ingestion.domain.ApiErrorResponse;
 import xyz.walk8243.cosm.ingestion.exception.BadRequestException;
-import xyz.walk8243.cosm.ingestion.exception.ConversionJobPublishException;
 import xyz.walk8243.cosm.ingestion.exception.PayloadTooLargeException;
 import xyz.walk8243.cosm.ingestion.exception.ResourceNotFoundException;
 import xyz.walk8243.cosm.ingestion.exception.StorageUploadException;
@@ -59,12 +58,6 @@ public class ApiExceptionHandler {
 	public ResponseEntity<ApiErrorResponse> handleStorageUploadFailure(StorageUploadException ex) {
 		return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
 				.body(ApiErrorResponse.of("storage_upload_failed", ex.getMessage()));
-	}
-
-	@ExceptionHandler(ConversionJobPublishException.class)
-	public ResponseEntity<ApiErrorResponse> handlePublishFailure(ConversionJobPublishException ex) {
-		return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
-				.body(ApiErrorResponse.of("conversion_publish_failed", ex.getMessage()));
 	}
 
 }
