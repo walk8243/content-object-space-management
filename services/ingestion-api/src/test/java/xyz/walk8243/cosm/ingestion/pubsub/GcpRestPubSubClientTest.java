@@ -132,6 +132,10 @@ class GcpRestPubSubClientTest {
 
 			assertThrows(IllegalArgumentException.class,
 					() -> client.publishRawJson("cosm-conversion-jobs", null, Map.of()));
+			assertThrows(IllegalArgumentException.class,
+					() -> client.publishRawJson(" ", rawJson, Map.of()));
+			assertThrows(IllegalArgumentException.class,
+					() -> client.publishRawJson(null, rawJson, Map.of()));
 
 			List<PubSubClient.ReceivedPubSubMessage> pulled = client.pull("cosm-conversion-results-ingestion", 5);
 			JsonNode pullRoot = objectMapper.readTree(pullBody.get());

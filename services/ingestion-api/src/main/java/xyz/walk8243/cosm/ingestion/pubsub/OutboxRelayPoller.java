@@ -94,6 +94,7 @@ public class OutboxRelayPoller {
 		}
 
 		int publishedCount = 0;
+		boolean attemptedPublish = false;
 		boolean leaseBudgetExhausted = false;
 
 		for (OutboxEvent.Claimed claimed : batch) {
@@ -124,10 +125,16 @@ public class OutboxRelayPoller {
 				long remainingLeaseMs = claimed.lockedUntil() == null
 						? 0L
 						: Duration.between(effectiveNow, claimed.lockedUntil()).toMillis();
-				if (remainingLeaseMs <= GcpRestPubSubClient.MAX_PUBLISH_DURATION_MS) {
+				// Allow the first event in a batch to proceed past Tx-Claim round-trip overhead when leaseDurationMs
+				// is configured near MIN_OUTBOX_LEASE_DURATION_MS (20,001ms+), while still aborting if >=50% of the
+				// lease was already lost before item 0 or <=20s remains for subsequent events.
+				long minRequiredLeaseMs = attemptedPublish
+						? GcpRestPubSubClient.MAX_PUBLISH_DURATION_MS
+						: Math.min(GcpRestPubSubClient.MAX_PUBLISH_DURATION_MS, cfg.leaseDurationMs() / 2);
+				if (remainingLeaseMs <= minRequiredLeaseMs) {
 					leaseBudgetExhausted = true;
 					log.warn("Outbox batch lease budget exhausted (remainingLeaseMs={}, thresholdMs={}); releasing remaining claims",
-							remainingLeaseMs, GcpRestPubSubClient.MAX_PUBLISH_DURATION_MS);
+							remainingLeaseMs, minRequiredLeaseMs);
 				}
 			}
 
@@ -141,6 +148,7 @@ public class OutboxRelayPoller {
 				continue;
 			}
 
+			attemptedPublish = true;
 			Map<String, String> attributes = parseAndEnrichAttributes(claimed);
 			try {
 				pubSubClient.publishRawJson(claimed.topic(), claimed.payload(), attributes);
@@ -196,6 +204,9 @@ public class OutboxRelayPoller {
 		}
 		attributes.putIfAbsent("outboxEventId", claimed.id().toString());
 		attributes.putIfAbsent("eventType", claimed.eventType());
+		if (claimed.jobId() != null) {
+			attributes.putIfAbsent("jobId", claimed.jobId().toString());
+		}
 		return attributes;
 	}
 

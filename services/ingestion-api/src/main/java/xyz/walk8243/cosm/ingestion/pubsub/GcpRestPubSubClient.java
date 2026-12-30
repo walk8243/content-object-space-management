@@ -51,6 +51,9 @@ public class GcpRestPubSubClient implements PubSubClient {
 
 	@Override
 	public void publishRawJson(String topic, String rawJsonPayload, Map<String, String> attributes) {
+		if (topic == null || topic.isBlank()) {
+			throw new IllegalArgumentException("topic must not be blank");
+		}
 		if (rawJsonPayload == null) {
 			throw new IllegalArgumentException("rawJsonPayload must not be null");
 		}

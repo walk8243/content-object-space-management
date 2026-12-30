@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import org.junit.jupiter.api.Test;
+import xyz.walk8243.cosm.ingestion.pubsub.GcpRestPubSubClient;
 
 class CosmPropertiesTest {
 
@@ -17,6 +18,7 @@ class CosmPropertiesTest {
 
 	@Test
 	void validatesOutboxPollerLeaseTimeoutAndBounds() {
+		assertEquals(GcpRestPubSubClient.MAX_PUBLISH_DURATION_MS, CosmProperties.MIN_OUTBOX_LEASE_DURATION_MS);
 		CosmProperties.OutboxPollerProperties defaults = CosmProperties.OutboxPollerProperties.defaults();
 		assertEquals(60_000L, defaults.leaseDurationMs());
 		assertEquals(10, defaults.maxAttempts());

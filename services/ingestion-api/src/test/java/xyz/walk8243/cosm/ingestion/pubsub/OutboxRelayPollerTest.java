@@ -28,6 +28,10 @@ class OutboxRelayPollerTest {
 	private final ObjectMapper objectMapper = JsonMapper.builder().build();
 
 	private static CosmProperties testProperties() {
+		return testPropertiesWithLease(60_000L);
+	}
+
+	private static CosmProperties testPropertiesWithLease(long leaseDurationMs) {
 		return new CosmProperties(
 				"cosm-local",
 				new CosmProperties.StorageProperties("http://127.0.0.1:4443", "cosm-verified-local"),
@@ -37,7 +41,7 @@ class OutboxRelayPollerTest {
 						"cosm-conversion-jobs",
 						"cosm-conversion-results-ingestion",
 						new CosmProperties.ResultsPollerProperties(false, 1000L, 10),
-						new CosmProperties.OutboxPollerProperties(true, 500L, 20, 60_000L, 3, 1_000L, 5_000L),
+						new CosmProperties.OutboxPollerProperties(true, 500L, 20, leaseDurationMs, 3, 1_000L, 5_000L),
 						CosmProperties.OutboxCleanupProperties.defaults()
 				),
 				new CosmProperties.CorsProperties("http://localhost:3000")
@@ -99,6 +103,70 @@ class OutboxRelayPollerTest {
 		assertEquals(List.of(first.id()), publishedIds);
 		assertEquals(List.of(first.id()), finalizedIds);
 		assertEquals(List.of(second.id()), releasedIds);
+	}
+
+	@Test
+	void makesForwardProgressAtMinimumValidLeaseDurationAndEnrichesFallbackJobIdAttribute() {
+		Instant t0 = Instant.parse("2026-12-30T00:00:00Z");
+		MutableClock clock = new MutableClock(t0);
+		long minValidLeaseMs = CosmProperties.MIN_OUTBOX_LEASE_DURATION_MS + 1L;
+		Instant leaseUntil = t0.plusMillis(minValidLeaseMs);
+
+		OutboxEvent.Claimed firstWithBrokenAttrs = new OutboxEvent.Claimed(
+				UUID.randomUUID(),
+				"conversion.job.requested",
+				"cosm-conversion-jobs",
+				UUID.randomUUID(),
+				"{\"jobId\":\"j1\"}",
+				"{malformed-json",
+				1,
+				3,
+				leaseUntil,
+				null,
+				t0,
+				t0
+		);
+		OutboxEvent.Claimed second = claimedEvent(1, 3, leaseUntil, null, t0.plusMillis(1));
+		List<Map<String, String>> capturedAttributes = new ArrayList<>();
+		List<UUID> releasedIds = new ArrayList<>();
+
+		OutboxRelayService relayService = new OutboxRelayService(null, null, null) {
+			@Override
+			public List<OutboxEvent.Claimed> claimNextBatch(Instant now, Duration leaseDuration, int batchSize) {
+				// Real DB claim round-trip takes >= 1ms, dropping remaining lease below 20,000ms before item 0.
+				clock.advance(Duration.ofMillis(50));
+				return List.of(firstWithBrokenAttrs, second);
+			}
+
+			@Override
+			public boolean finalizePublished(UUID id, int claimedAttemptCount, Instant now) {
+				return true;
+			}
+
+			@Override
+			public boolean releaseUnattemptedClaim(UUID id, int claimedAttemptCount, Instant now) {
+				releasedIds.add(id);
+				return true;
+			}
+		};
+
+		PubSubClient pubSubClient = new RecordingPubSubClient((topic, rawJson, attrs) -> {
+			capturedAttributes.add(attrs);
+			clock.advance(Duration.ofMillis(20));
+		});
+
+		OutboxRelayPoller poller = new OutboxRelayPoller(
+				relayService, pubSubClient, objectMapper, testPropertiesWithLease(minValidLeaseMs))
+				.withClock(clock);
+
+		int published = poller.pollOnce(t0);
+		assertEquals(1, published, "First event must still publish without livelocking when lease is 20,001ms");
+		assertEquals(1, capturedAttributes.size());
+		assertEquals(firstWithBrokenAttrs.id().toString(), capturedAttributes.get(0).get("outboxEventId"));
+		assertEquals("conversion.job.requested", capturedAttributes.get(0).get("eventType"));
+		assertEquals(firstWithBrokenAttrs.jobId().toString(), capturedAttributes.get(0).get("jobId"));
+		assertEquals(List.of(second.id()), releasedIds,
+				"Second event must be released when remaining lease is <= 20,000ms after first publish");
 	}
 
 	@Test
