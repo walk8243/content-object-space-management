@@ -26,7 +26,7 @@ COSMは「空間・物体・型」の3階層モデルでメディア資産を最
 |Distribution Service|Bun (TypeScript)|一般ユーザー向けの Read 専用コンテンツ配信プロキシ。認証・認可チェックと本番（Verified）バケットからのセキュアな配信を担当（本番バケットの Read 権限のみ保持）。※本番外部公開時は前段に CDN（Cloud CDN 等）を配置する想定（開発スコープ外）。|
 |Metadata Store|Cloud SQL (PostgreSQL)|空間・物体・型・変換ジョブのリレーション、および各ファイルのメタデータ（JSONB形式）の永続化。|
 |Object Storage|Cloud Storage (GCS)|メディアファイル実体の保存先。Quarantine（隔離用）バケットと本番（Verified）バケットを分離運用。**選定理由**: S3 互換 API（Interop）も備えポータビリティを確保しつつ、署名付き URL や GCP ネイティブのイベント通知と統合できるオブジェクトストレージ。|
-|Message Broker|Cloud Pub/Sub|Ingestion API と Conversion Worker 間でジョブ・結果イベントを伝達する基盤。**選定理由**: Pull 型のメッセージキューによりバックプレッシャー制御と非同期リトライを実現できるため。|
+|Message Broker|Cloud Pub/Sub|Ingestion API・Virus Scan Worker・Conversion Worker 間でオブジェクト作成通知・ジョブ・結果イベントを伝達する基盤。**選定理由**: Pull 型のメッセージキューによりバックプレッシャー制御と非同期リトライを実現できるため。|
 
 ```mermaid
 graph TD
@@ -38,7 +38,7 @@ graph TD
             Dist[Bun Distribution Service<br/>Read Only]
             UI[Next.js WebUI]
             API[Spring Boot Ingestion API<br/>Write Coordinator]
-            Scanner[Virus Scan Worker<br/>ClamAV etc.]
+            Scanner["Rust Virus Scan Worker<br/>+ ClamAV clamd"]
             Worker[Rust Conversion Worker]
         end
 

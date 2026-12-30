@@ -9,7 +9,7 @@
 
 ## 1. 背景と課題 (Context & Problem Statement)
 
-`AGENTS.md` のアーキテクチャ不変ルールでは、以下の 4 原則が必須とされている。
+`AGENTS.md` のアーキテクチャ不変ルール、ならびに先行する [ADR 0001](./0001-transactional-outbox-for-pubsub.md)（Transactional Outbox）および [ADR 0002](./0002-conversion-worker-reliability-lease-idempotency-dlq.md)（Pull 型ワーカー信頼性設計）では、以下の原則が定義されている。
 
 - Cloud SQL (PostgreSQL) への Write 責務は **Ingestion API (Spring Boot)** のみに集約し、非同期ワーカー（Virus Scan Worker / Conversion Worker）は DB へ直接書き込まない。
 - Cloud Storage (GCS) の物理パスは不変 ID ベース（`/{space_id}/{object_id}/{type_name}/{job_id}/<filename>`）とする。
@@ -71,8 +71,8 @@ Phase 1 のローカル基盤（`infra/local/compose.yaml`・`infra/local/script
 | コンポーネント | Quarantine バケット | Verified バケット | Cloud SQL (PostgreSQL) | Cloud Pub/Sub |
 | :--- | :--- | :--- | :--- | :--- |
 | **Web UI (Browser)** | 署名付き URL による単一オブジェクト `PUT` のみ | アクセス不可（配信は Distribution Service 経由） | アクセス不可 | アクセス不可 |
-| **Ingestion API (Spring Boot)** | 署名付き URL 発行のみ（本番は IAM `signBlob` のみ、オブジェクト Read/Write 不要） | オブジェクト直接操作なし（Phase 1 互換廃止後） | **Read / Write（唯一の Write 窓口）** | Publish: `cosm-conversion-jobs`（Outbox 経由）<br/>Subscribe: `cosm-scan-results-ingestion`, `cosm-quarantine-events-dlq-ingestion`, `cosm-conversion-results-ingestion`, `cosm-conversion-jobs-dlq-ingestion` |
-| **Virus Scan Worker (Rust + `clamd`)** | Read / Delete（`roles/storage.objectAdmin` 最小カスタムロール） | Create / Read Metadata（コピー先 `rewriteTo` およびべき等存在確認） | **アクセス不可** | Subscribe: `cosm-quarantine-events-worker`<br/>Publish: `cosm-scan-results` |
+| **Ingestion API (Spring Boot)** | 署名付き URL 発行のみ（本番は IAM Credentials API `iam.serviceAccounts.signBlob`［`roles/iam.serviceAccountTokenCreator`］のみ、オブジェクト Read/Write 不要） | オブジェクト直接操作なし（#67 での Phase 1 互換廃止後） | **Read / Write（唯一の Write 窓口）** | Publish: `cosm-conversion-jobs`（Outbox 経由）<br/>Subscribe: `cosm-scan-results-ingestion`, `cosm-quarantine-events-dlq-ingestion`, `cosm-conversion-results-ingestion`, `cosm-conversion-jobs-dlq-ingestion` |
+| **Virus Scan Worker (Rust + `clamd`)** | Read / Delete のみ（`storage.objects.get`, `storage.objects.delete` の最小カスタムロール） | Create / Read Metadata のみ（`storage.objects.get`, `storage.objects.create`［メタデータ補完 `PATCH` 利用時は `storage.objects.update` を追加］の最小カスタムロール、`delete` 権限なし） | **アクセス不可** | Subscribe: `cosm-quarantine-events-worker`<br/>Publish: `cosm-scan-results` |
 | **Conversion Worker (Rust)** | **アクセス不可** | Read / Write（変換元取得・変換成果物保存・メタデータ確認） | **アクセス不可** | Subscribe: `cosm-conversion-jobs-worker`<br/>Publish: `cosm-conversion-results` |
 | **Distribution Service (Bun)** | **アクセス不可** | **Read のみ**（`roles/storage.objectViewer`） | **Read のみ** | アクセス不可 |
 
@@ -158,9 +158,10 @@ CREATE INDEX IF NOT EXISTS idx_objects_quarantined_expiry
 
 #### V4 署名付き URL 発行と `StorageSignedUrlSigner` 抽象
 
-- **署名拘束ヘッダー（tamper-proofing）**:
-  - `Host`、`Content-Type`、`X-Goog-Content-Length-Range: <sizeBytes>,<sizeBytes>`、`X-Goog-Meta-Cosm-Object-Id`、`X-Goog-Meta-Cosm-Job-Id` を `X-Goog-SignedHeaders` に含め、TTL デフォルト `900` 秒（15 分）で発行する。
-  - これにより申告サイズ超過のバイナリや別 `Content-Type` での上書きアップロードを Cloud Storage (GCS) 側で拒否する。
+- **署名拘束ヘッダー（tamper-proofing）と正規化規約**:
+  - `Host`、`Content-Type`、`X-Goog-Content-Length-Range: <sizeBytes>,<sizeBytes>`、`X-Goog-Meta-Cosm-Object-Id`、`X-Goog-Meta-Cosm-Job-Id` を署名対象に含め、TTL デフォルト `900` 秒（15 分）で発行する。
+  - V4 署名仕様に従い、`X-Goog-SignedHeaders` および Canonical Request の `CanonicalHeaders` ではヘッダー名をすべて**小文字化して辞書順ソート**（`content-type;host;x-goog-content-length-range;x-goog-meta-cosm-job-id;x-goog-meta-cosm-object-id`）する。
+  - これにより申告サイズと異なるバイト長や別 `Content-Type` での上書きアップロードを本番 Cloud Storage (GCS) 側で拒否する。
 - **本番モード（`mode = gcp-iam-v4`）**:
   - GKE Workload Identity を用い、秘密鍵 JSON ファイルをコンテナに配置せずに **IAM Credentials API `signBlob`** で Canonical Request の SHA-256 署名を取得して V4 署名付き URL（`https://storage.googleapis.com/{quarantineBucket}/{objectKey}?...`）を組み立てる。
 - **ローカルエミュレータモード（`mode = emulator`）**:
@@ -169,8 +170,8 @@ CREATE INDEX IF NOT EXISTS idx_objects_quarantined_expiry
 #### 未アップロード放置セッションの期限切れ回収（2 段構え）
 
 1. **DB 側（Ingestion API `ExpiredUploadSessionCleaner`）**:
-   - `status = 'quarantined'` かつ `upload_expires_at + gracePeriod < NOW()`（`gracePeriod` デフォルト `600` 秒＝10 分）の行を定期スキャンし、単調ガード付きで `objects.status = 'rejected'`・未終端 `object_types.status = 'failed'`（`error_message = 'Upload session expired before scan completion'`）へ遷移させる。
-   - **猶予時間 `gracePeriod` の意図**: 署名付き URL の期限終了直前に完了した `PUT` のスキャン処理中に誤って `rejected` へ遷移させないため。
+   - `status = 'quarantined'` かつ `upload_expires_at + gracePeriod < NOW()`（`gracePeriod` デフォルト `1800` 秒＝30 分）の行を定期スキャンし、単調ガード付きで `objects.status = 'rejected'`・未終端 `object_types.status = 'failed'`（`storage_object_key = NULL`, `error_message = 'Upload session expired before scan completion'`）へ遷移させる。
+   - **猶予時間 `gracePeriod` の不変条件**: 署名付き URL の有効期限終了直前に完了した `PUT` がスキャン中または一時障害リトライ中に誤って期限切れ `rejected` へ遷移しないよう、**`upload_session_grace_seconds > WORKER_MAX_LEASE_DURATION_SECS`**（例: `1800s > 600s`）を必ず満たす設定とする。
 2. **ストレージ側（Cloud Storage (GCS) Object Lifecycle Management）**:
    - Quarantine バケットには `age >= 1 day` の自動削除ライフサイクルルールを設定し、スキャンワーカー停止や予期せぬ例外で残った未参照オブジェクトを確実に回収する。
 
@@ -185,7 +186,7 @@ CREATE INDEX IF NOT EXISTS idx_objects_quarantined_expiry
 | Topic | `cosm-scan-results` | スキャン結果イベント（`clean` / `infected` / `failed`） | Publisher: Virus Scan Worker |
 | Subscription | `cosm-scan-results-ingestion` | スキャン結果反映・Outbox 変換ジョブ投入 | Subscriber: Ingestion API（`VirusScanResultPoller`） |
 
-`cosm-quarantine-events-worker` の作成/更新 JSON 設定（初期化順序は ADR 0002 と同様、`cosm-quarantine-events-dlq` トピック → `cosm-quarantine-events-dlq-ingestion` サブスクリプション → `cosm-quarantine-events` トピック → `cosm-quarantine-events-worker` サブスクリプションの順とし、`409 Conflict` 時は `PATCH` で冪等同期する）:
+`cosm-quarantine-events-worker` の作成/更新 JSON 設定（初期化順序は [ADR 0002](./0002-conversion-worker-reliability-lease-idempotency-dlq.md) と同様、`cosm-quarantine-events-dlq` トピック → `cosm-quarantine-events-dlq-ingestion` サブスクリプション → `cosm-quarantine-events` トピック → `cosm-quarantine-events-worker` サブスクリプションの順とし、`409 Conflict` 時は `PATCH` で冪等同期する）:
 
 ```json
 {
@@ -209,7 +210,7 @@ CREATE INDEX IF NOT EXISTS idx_objects_quarantined_expiry
 
 ### 3.4 Rust 製 `services/virus-scan-worker` ＋ 実機 ClamAV (`clamd`) 連携・べき等リカバリ仕様
 
-`services/virus-scan-worker` は `services/conversion-worker` と同じ Rust / Cargo 構成（HTTP ヘルスチェック `GET /health` ポート `8083`、Cloud SQL (PostgreSQL) 直接アクセスなし）とし、ADR 0002 の Pull 型ワーカー信頼性規約をそのまま継承する。
+`services/virus-scan-worker` は `services/conversion-worker` と同じ Rust / Cargo 構成（HTTP ヘルスチェック `GET /health` ポート `8083`、Cloud SQL (PostgreSQL) 直接アクセスなし）とし、[ADR 0002](./0002-conversion-worker-reliability-lease-idempotency-dlq.md) の Pull 型ワーカー信頼性規約をそのまま継承する。
 
 #### Lease 管理・排他制御（ADR 0002 準拠）
 
@@ -226,37 +227,39 @@ CREATE INDEX IF NOT EXISTS idx_objects_quarantined_expiry
 
 #### DB 非依存クラッシュリカバリ真理値表
 
-Virus Scan Worker は DB を参照しないため、移動・削除直後〜結果 Publish 前や Ack 前のクラッシュによる再配信時にも以下の真理値表で安全に収束させる。
+Virus Scan Worker は DB を参照しないため、スキャン開始前に Quarantine バケットと Verified バケットの双方へ軽量な `GET metadata`（本体ダウンロードなし）を実行し、移動・削除直後〜結果 Publish 前や Ack 前のクラッシュによる再配信時にも以下の真理値表で決定論的に収束させる。
 
 | Quarantine `GET metadata` | Verified `GET metadata` | 解釈 | Worker の動作 |
 | :--- | :--- | :--- | :--- |
-| `200 OK` | （確認不要または `404`） | 未処理またはスキャン途中再配信 | 通常のスキャンフローを実行する |
-| `200 OK` | `200 OK` | Verified へコピー完了直後〜Quarantine 削除前にクラッシュ | `metadata.cosmJobId == original_job_id` かつ `cosmScanStatus == "clean"` であれば再スキャンをスキップし、Quarantine を冪等 `DELETE` → `status="clean"` 再 Publish → Ack（メタデータ不一致時は通常スキャン） |
-| `404 Not Found` | `200 OK` | Clean 移動・Quarantine 削除完了直後〜結果 Publish / Ack 前にクラッシュ | `metadata.cosmJobId == original_job_id` のメタデータから `ScanResultMessage`（`status="clean"`）を再構築して Publish → Ack |
-| `404 Not Found` | `404 Not Found` | Infected 削除直後〜結果 Publish / Ack 前にクラッシュ、またはライフサイクル削除済み | `ScanResultMessage`（`status="failed"`, `reason="quarantine_object_missing_or_deleted"`）を Publish → Ack（すでに `active` / `rejected` の場合は Ingestion API の単調ガードで安全に無視） |
+| `200 OK` | `404 Not Found` | 未処理またはスキャン途中での再配信 | 通常のスキャンフローを実行する |
+| `200 OK` | `200 OK` | Verified へコピー完了直後〜Quarantine 削除前にクラッシュ | `metadata.cosmJobId == original_job_id` かつ `metadata.cosmScanStatus == "clean"` であれば再スキャンをスキップし、Quarantine を冪等 `DELETE` → `status="clean"` 再 Publish → Ack（メタデータ不一致時は通常スキャンを実行して上書き収束） |
+| `404 Not Found` | `200 OK` | Clean 移動・Quarantine 削除完了直後〜結果 Publish / Ack 前にクラッシュ | `metadata.cosmJobId == original_job_id` かつ `metadata.cosmScanStatus == "clean"` であれば Verified メタデータから `ScanResultMessage`（`status="clean"`）を再構築して Publish → Ack（メタデータ不一致時は `status="failed"`, `errorCode="verified_metadata_mismatch"` を Publish → Ack） |
+| `404 Not Found` | `404 Not Found` | Infected / 検証失敗削除直後〜結果 Publish / Ack 前にクラッシュ、またはライフサイクル削除済み | `ScanResultMessage`（`status="failed"`, `errorCode="quarantine_object_missing_or_deleted"`）を Publish → Ack（すでに `active` / `rejected` の場合は Ingestion API の単調ガードで安全に無視） |
 
-#### 形式検証・`clamd` TCP `3310` `INSTREAM` ストリーミングスキャン
+#### 1 パスストリーミングによる `clamd` TCP `3310` `INSTREAM` スキャンとマジックバイト形式検証（判定優先順位）
 
-1. **サイズ上限チェック**: Quarantine メタデータの `size` が `0` または `WORKER_MAX_SCAN_SIZE_BYTES` を超過していた場合は Quarantine から即時 `DELETE` し、`status="failed"`（`reason="file_size_out_of_range"`）を Publish → Ack する。
-2. **ストリーミングダウンロード＋先頭マジックバイト形式検証**:
-   - ファイル全体をメモリに溜め込まず、チャンクストリーミングで読み出しつつ先頭バイト列から実ファイル形式（PNG / JPEG / WebP 等）を判定する。
-   - 宣言 `contentType` と実マジックバイトが不一致（偽装アップロード）の場合は、**Verified へ移動せず Quarantine から即時 `DELETE`** し、`status="failed"`（`reason="content_type_mismatch"`）を Publish → Ack する。
-3. **`clamd` `zINSTREAM\0` プロトコル**:
-   - TCP `3310` へ接続し、コマンド `"zINSTREAM\0"` を送信する。
-   - チャンクごとに `[4-byte big-endian chunk length][chunk bytes]` を送信し（推奨チャンクサイズ 64KB）、EOF 到達後に `[0x00, 0x00, 0x00, 0x00]` を送信して応答（`\0` 終端）を読み取る。
-   - `stream: OK` → **Clean**、`stream: <SIGNATURE> FOUND` → **Infected**、`INSTREAM size limit exceeded` → サイズ超過エラー（恒久 `failed`＋Quarantine 削除）、その他通信切断・タイムアウト・`ERROR` 応答 → 一時障害（Quarantine 保持のまま Nack）と判定する。
+1. **事前サイズ上限チェック**: Quarantine メタデータの `size` が `0` または `WORKER_MAX_SCAN_SIZE_BYTES` を超過していた場合は Quarantine から即時 `DELETE` し、`status="failed"`（`errorCode="file_size_out_of_range"`）を Publish → Ack する。
+2. **単一ストリームでの `clamd` `zINSTREAM\0` 送信＋インフライト先頭マジックバイト検査**:
+   - ファイル全体をメモリに溜め込まず、Quarantine からチャンクストリーミングで読み出しながら累積読取バイト数を計上しつつ（エミュレータ等で `X-Goog-Content-Length-Range` が強制されない環境でも、実ストリームが `0` バイトまたは `WORKER_MAX_SCAN_SIZE_BYTES` を超過した時点で即時中断して Quarantine 削除＋`errorCode="file_size_out_of_range"` とする）、先頭バイト列から実ファイル形式（PNG / JPEG / WebP 等）をインフライト記録し、そのまま TCP `3310` の `clamd` へ `"zINSTREAM\0"` ＋ `[4-byte big-endian chunk length][chunk bytes]`（推奨チャンクサイズ 64KB）＋ EOF `[0x00, 0x00, 0x00, 0x00]` を送信して `\0` 終端応答を読み取る。
+   - **判定優先順位（`Infected` 最優先の理由）**:
+     - **第 1 優先（`Infected`）**: `clamd` が `stream: <SIGNATURE> FOUND` を返した場合は、**マジックバイトが宣言 `contentType` と一致するか否かに関わらず最優先で `status="infected"`（`signature="<SIGNATURE>"`）と判定**し、Verified へ一切書き込まず Quarantine から即時物理 `DELETE` する。これにより、(a) 本番環境で画像拡張子・`image/png` に偽装された実行形式マルウェアの検出シグネチャ証跡を確実に記録でき、(b) 68 バイトの EICAR 標準テスト文字列（ClamAV 仕様上 offset 0 先頭配置が必須）を `image/png` セッション経由でアップロードする E2E テスト（#67）でも実機 `clamd` の `Infected` 判定経路を一貫して検証できる。
+     - **第 2 優先（サイズ超過 / 形式偽装による恒久 `failed`）**: `clamd` が `INSTREAM size limit exceeded` を返した場合は `errorCode="clamd_size_limit_exceeded"` として Quarantine から即時 `DELETE` する。`clamd` が `stream: OK` を返した場合のみ、記録済みの先頭マジックバイト実形式と宣言 `contentType` を照合し、不一致（HTML / テキスト等の非マルウェア偽装アップロード）であれば **Verified へ移動せず Quarantine から即時 `DELETE`** し、`status="failed"`（`errorCode="content_type_mismatch"`）を Publish → Ack する。
+     - **第 3 優先（`Clean`）**: `clamd` が `stream: OK` **かつ** 実マジックバイトが宣言 `contentType` と一致した場合のみ Clean と判定する。
+     - **一時障害**: 上記以外の `clamd` 通信切断・タイムアウト・`ERROR` 応答は一時障害とし、Quarantine オブジェクトを保持したまま Nack する。
 
 #### 結果別アクション・3 分類エラー処理
 
 | 分類 | 判定・具体例 | Storage 操作 | `cosm-scan-results` Publish | Pub/Sub Ack / Nack |
 | :--- | :--- | :--- | :--- | :--- |
-| **Clean** | `clamd` 応答 `stream: OK` かつ形式検証 OK | Cloud Storage (GCS) JSON API v1 `rewriteTo` で Verified バケットの同一キーへコピー（`rewriteToken` で `done == true` までループ、`metadata` に `cosmJobId` と `cosmScanStatus: "clean"` を付与）→ Quarantine `DELETE`（`404` 冪等許容） | `status: "clean"`, `verifiedBucket`, `objectKey`, `contentType`, `sizeBytes`（Publish 成功まで Ack しない） | Ack |
-| **Infected** | `clamd` 応答 `stream: <SIG> FOUND` | **Verified へは一切書き込まず**、Quarantine から即時物理 `DELETE`（`404` 冪等許容） | `status: "infected"`, `signature: "<SIG>"` | Ack |
-| **① 恒久拒否エラー** | マジックバイト偽装、サイズ上限超過、`clamd` size limit 超過 | Quarantine から即時 `DELETE` | `status: "failed"`, `errorReason` | Ack |
+| **Clean** | `clamd` 応答 `stream: OK` かつマジックバイト形式検証 OK | Cloud Storage (GCS) JSON API v1 `rewriteTo` で Verified バケットの同一キーへコピー（`rewriteToken` で `done == true` までループ、`metadata` に `cosmJobId` と `cosmScanStatus: "clean"` を付与）→ Quarantine `DELETE`（`404` 冪等許容） | `status: "clean"`, `bucket: verifiedBucket`, `objectKey`, `contentType`, `sizeBytes`（Publish 成功まで Ack しない） | Ack |
+| **Infected** | `clamd` 応答 `stream: <SIG> FOUND`（マジックバイト不一致時を含む最優先判定） | **Verified へは一切書き込まず**、Quarantine から即時物理 `DELETE`（`404` 冪等許容） | `status: "infected"`, `signature: "<SIG>"`, `errorCode: "virus_detected"`, `errorMessage` | Ack |
+| **① 恒久拒否エラー** | `clamd` `OK` 後のマジックバイト偽装、サイズ範囲外、`clamd` size limit 超過 | **Verified へは一切書き込まず**、Quarantine から即時 `DELETE`（`404` 冪等許容） | `status: "failed"`, `errorCode`, `errorMessage` | Ack |
 | **② 一時障害 / OOM** | `clamd` 接続断・タイムアウト、Cloud Storage (GCS) `408`/`429`/`5xx`、結果 Publish 失敗 | **Quarantine を削除せず保持** | なし（結果 Publish 失敗時は未完了扱い） | ハートビート停止待機後に明示的 Nack（上限超過時は DLQ へ退避） |
-| **③ Poison メッセージ** | Base64 / UTF-8 デコード不能、JSON 破損、必須項目欠落 | 操作なし | なし | 警告ログ出力後に明示的 Nack → DLQ へ誘導（ADR 0002 のローカル安全弁 `WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK=10` 適用） |
+| **③ Poison メッセージ** | Base64 / UTF-8 デコード不能、JSON 破損、必須項目欠落 | 操作なし | なし | 警告ログ出力後に明示的 Nack → DLQ へ誘導（[ADR 0002](./0002-conversion-worker-reliability-lease-idempotency-dlq.md) のローカル安全弁 `WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK=10` 適用） |
 
 #### `ScanResultMessage` JSON スキーマ例
+
+`bucket` は `status == "clean"` のときコピー先の `verifiedBucket`、`status` が `"infected"` / `"failed"` のときは削除元の `quarantineBucket`（または `null`）を設定する。
 
 ```json
 {
@@ -269,6 +272,7 @@ Virus Scan Worker は DB を参照しないため、移動・削除直後〜結�
   "contentType": "image/png",
   "sizeBytes": 124560,
   "signature": null,
+  "errorCode": null,
   "errorMessage": null,
   "scannedAt": "2026-12-30T10:50:00Z"
 }
@@ -292,6 +296,23 @@ stateDiagram-v2
     deleted --> [*]
 ```
 
+#### `object_types.status`（`original` および派生変換 `Type`）単調状態遷移図
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending : upload-sessions 発行時に original と派生 Type を INSERT
+    pending --> ready : original が clean 受信で storage_bucket を Verified へ更新
+    pending --> processing : 派生 Type が clean 後の Outbox 変換開始通知を受信
+    pending --> ready : 派生 Type が変換完了通知を受信
+    pending --> failed : スキャン infected または failed または DLQ または 期限切れ または 変換失敗
+    processing --> ready : 派生 Type が変換完了通知を受信
+    processing --> failed : 派生 Type が変換失敗通知 または 変換 DLQ 反映
+    ready --> ready : 重複イベントや遅延通知は無視
+    failed --> failed : 重複イベントや遅延通知は無視
+    ready --> [*]
+    failed --> [*]
+```
+
 #### Clean / Infected E2E シーケンス図
 
 ```mermaid
@@ -299,11 +320,11 @@ sequenceDiagram
     participant UI as Web UI
     participant API as Ingestion API
     participant DB as Cloud SQL PostgreSQL
-    participant GCS_Q as GCS Quarantine
+    participant GCS_Q as Cloud Storage Quarantine
     participant PS as Cloud Pub/Sub
     participant Scan as Virus Scan Worker
     participant Clam as ClamAV clamd
-    participant GCS_V as GCS Verified
+    participant GCS_V as Cloud Storage Verified
     participant Conv as Conversion Worker
     participant Dist as Distribution Service
 
@@ -344,18 +365,20 @@ sequenceDiagram
     end
 ```
 
-#### 単一トランザクション境界と SQL ガード（ADR 0001 連携）
+#### 単一トランザクション境界と SQL ガード（[ADR 0001](./0001-transactional-outbox-for-pubsub.md) 連携）
 
 - **`clean` 受信時（`VirusScanResultService#handleClean`）**:
+  - まず `ScanResultMessage.bucket` が設定上の `verifiedBucket` と一致し、`objectKey` が不変 ID パス規約を満たすことを検証する（不一致時は `active` へ昇格させず警告ログを出力して `handleRejected` 相当で安全に拒否する）。
   - 単一トランザクション内で以下を実行し、コミット成功後にのみ `cosm-scan-results-ingestion` を Ack する。
-    1. `UPDATE objects SET status = 'active', updated_at = NOW() WHERE id = :objectId AND status = 'quarantined'`
-    2. `UPDATE object_types SET status = 'ready', storage_bucket = :verifiedBucket, content_type = :contentType, size_bytes = :sizeBytes, updated_at = NOW() WHERE object_id = :objectId AND job_id = :originalJobId AND type_name = 'original' AND status = 'pending'`
-    3. **手順 2 の更新件数が `1` 件の場合のみ**、`object_types` の未終端変換対象行（`type_name = 'thumbnail_png' AND status = 'pending'`）を参照し、`outbox_events` へ変換ジョブを INSERT する。
-  - これにより、`clean` の重複配信や再実行時にも重複 Outbox レコードは一切生成されず、かつ DB 更新と変換ジョブ発行の原子性が完全に保証される。
+    1. `UPDATE objects SET status = 'active', upload_expires_at = NULL, updated_at = NOW() WHERE id = :objectId AND space_id = :spaceId AND status = 'quarantined'`
+    2. **手順 1 の更新件数が `1` 件の場合のみ**（`0` 件＝すでに `active` 反映済み、または期限切れ・削除等で `rejected` / `deleted` 遷移済みの場合は手順 2・手順 3 を実行せず早期リターンし、既存状態が `rejected` だった遅延 `clean` 競合時は #62 孤児清掃向けの構造化警告ログを出力する）、次を実行する:
+       `UPDATE object_types SET status = 'ready', storage_bucket = :verifiedBucket, storage_object_key = :objectKey, content_type = :contentType, size_bytes = :sizeBytes, error_message = NULL, updated_at = NOW() WHERE object_id = :objectId AND job_id = :originalJobId AND type_name = 'original' AND status = 'pending'`
+    3. **手順 1 および手順 2 の更新件数がいずれも `1` 件の場合のみ**、`object_types` の未終端変換対象行（`type_name = 'thumbnail_png' AND status = 'pending'`）を参照し、`sourceBucket = verifiedBucket`・`targetBucket = verifiedBucket` の `ConversionJobMessage` ペイロードと `attributes = {"jobId": "<thumbnailJobId>", "eventType": "CONVERSION_JOB"}`（[ADR 0002](./0002-conversion-worker-reliability-lease-idempotency-dlq.md) の変換 DLQ フォールバック用属性）を持つレコードを `outbox_events` へ INSERT する。
+  - これにより、`clean` の重複配信や遅延到着時にも状態逆転や重複 Outbox レコードは一切生成されず、かつ DB 更新と変換ジョブ発行の原子性が完全に保証される。
 - **`infected` / `failed` 受信時（`VirusScanResultService#handleRejected`）**:
   - 単一トランザクション内で以下を実行し、`outbox_events` への INSERT は一切行わずコミット後に Ack する。
-    1. `UPDATE objects SET status = 'rejected', updated_at = NOW() WHERE id = :objectId AND status = 'quarantined'`
-    2. `UPDATE object_types SET status = 'failed', storage_object_key = NULL, error_message = :reason, updated_at = NOW() WHERE object_id = :objectId AND status NOT IN ('ready', 'failed')`
+    1. `UPDATE objects SET status = 'rejected', upload_expires_at = NULL, updated_at = NOW() WHERE id = :objectId AND space_id = :spaceId AND status = 'quarantined'`
+    2. **手順 1 の更新件数が `1` 件の場合のみ**、`UPDATE object_types SET status = 'failed', storage_object_key = NULL, error_message = :reason, updated_at = NOW() WHERE object_id = :objectId AND status NOT IN ('ready', 'failed')` を実行する（すでに `active` 遷移済みのオブジェクトへ遅延 `failed` が到着しても既存 `ready` / 変換中 `Type` を破壊しない）。
 - **`QuarantineScanDlqPoller` のキー抽出優先順位**:
   1. `JsonNode` でペイロードのルート `"name"` フィールドを緩やかに抽出する。
   2. Base64 / JSON 破損でペイロード解析不能な場合は、Cloud Storage (GCS) の Pub/Sub 通知標準属性 **`attributes["objectId"]`**（単一 UUID ではなく `{spaceId}/{objectId}/original/{originalJobId}/{filename}` の 5 セグメント GCS オブジェクトキー文字列）をフォールバック参照してパースし、`handleRejected` へ委譲する。
@@ -399,7 +422,7 @@ cosm:
     public-base-url: ${GCS_PUBLIC_BASE_URL:http://localhost:4443}
     signed-url-mode: ${COSM_STORAGE_SIGNED_URL_MODE:emulator}
     signed-url-ttl-seconds: ${COSM_UPLOAD_SIGNED_URL_TTL_SECONDS:900}
-    upload-session-grace-seconds: ${COSM_UPLOAD_SESSION_GRACE_SECONDS:600}
+    upload-session-grace-seconds: ${COSM_UPLOAD_SESSION_GRACE_SECONDS:1800}
   pubsub:
     scan-results-subscription: ${PUBSUB_SUBSCRIPTION_SCAN_RESULTS:cosm-scan-results-ingestion}
     quarantine-events-dlq-subscription: ${PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ:cosm-quarantine-events-dlq-ingestion}
@@ -419,7 +442,7 @@ cosm:
 
 ### 4.1 Docker 内外 URL 分離・CORS・XML API / JSON API パスエンコード差異
 
-- **内部 URL と公開 URL の分離**: コンテナ間通信は `http://gcs-emulator:4443`、ブラウザへ返す署名付き URL は `http://localhost:4443` を使用する（`fake-gcs-server` に `-public-host localhost:${GCS_PORT:-4443}` を指定）。
+- **内部 URL と公開 URL の分離（カスタム `GCS_PORT` 同期）**: コンテナ間通信は `http://gcs-emulator:4443`、ブラウザやホスト側 E2E スクリプトへ返す署名付き URL は `http://localhost:${GCS_PORT:-4443}` を使用する。`fake-gcs-server` は `-public-host localhost:${GCS_PORT:-4443}` と受信 `Host` ヘッダーの一致で XML API パス（`/{bucket}/{object}`）をルーティングするため、`infra/local/compose.yaml` の `ingestion-api` にも `GCS_PUBLIC_BASE_URL: ${GCS_PUBLIC_BASE_URL:-http://localhost:${GCS_PORT:-4443}}` を渡し、隔離 E2E テスト（`GCS_PORT=24443` 等）でもホスト・ポートが完全一致するようにする。
 - **CORS ヘッダー**: ブラウザ直接 `PUT` のプリフライトを通すため、`fake-gcs-server` 起動フラグに `-cors-headers Content-Type,X-Goog-Content-Length-Range,X-Goog-Meta-Cosm-Object-Id,X-Goog-Meta-Cosm-Job-Id` を付与する。本番 Cloud Storage (GCS) バケットにも同等の CORS ポリシー（`PUT`, `OPTIONS`）を設定する。
 - **パスエンコード差異**: Cloud Storage (GCS) JSON API v1（`GET`/`DELETE`/`rewriteTo`）ではオブジェクトキーの `/` を `%2F` へエンコードして `/o/{encodedKey}` に渡す一方、XML API 署名付き URL では `/{bucket}/{spaceId}/{objectId}/...` のようにスラッシュを区切りとして保持したパス形式（各セグメントを個別に URL エンコード）を使用する。
 
@@ -427,19 +450,19 @@ cosm:
 
 - **無限ループ防止**: `fake-gcs-server:1.52.2` に `-event.pubsub-project-id` と `-event.pubsub-topic=cosm-quarantine-events` を指定する際は、**必ず `-event.bucket=cosm-quarantine-local` および `-event.list=finalize` を併用**する。未指定だと Verified バケットへのコピーや変換成果物アップロードでも通知が発火する。
 - **起動順序**: `gcs-emulator` は `pubsub-emulator` の `service_healthy` を待って起動させる（`depends_on`）。
-- **署名検証スキップ仕様**: `fake-gcs-server` は V4 署名値そのものの暗号検証をスキップする。そのため、V4 Canonical Request 生成および署名フォーマットの正しさは `services/ingestion-api` の単体テストで固定時計・テスト用秘密鍵を用いて厳密に検証する。
+- **署名・サイズ拘束検証スキップ仕様**: `fake-gcs-server` は V4 署名値の暗号検証および `X-Goog-Content-Length-Range` ヘッダーのサイズ拘束検証をスキップする。そのため、V4 Canonical Request 生成（小文字化・辞書順ソート済み `X-Goog-SignedHeaders` 含む）および署名フォーマットの正しさは `services/ingestion-api` の単体テストで固定時計・テスト用秘密鍵を用いて厳密に検証し、実ストリームのサイズ上限拘束は `services/virus-scan-worker` のチャンク読取バイト数検査でも多層防御する。
 - **`rewriteTo` と `metadata` 上書き**: `fake-gcs-server` における `POST /storage/v1/b/{srcBucket}/o/{srcObj}/rewriteTo/b/{dstBucket}/o/{dstObj}` でカスタムメタデータ（`cosmJobId`, `cosmScanStatus`）が保持・更新されない場合に備え、#65 実装時に実機結合テストで確認し、必要に応じて JSON API `PATCH` メタデータ更新で補完する。
 
 ### 4.3 全環境常時実機 ClamAV (`clamd`) の起動・メモリ・`freshclam` CDN レート制限対策
 
-- **定義 DB 同梱イメージと `CLAMAV_NO_FRESHCLAMD=true`**: GitHub Actions 等の共有 IP から `freshclam` を毎回実行すると ClamAV CDN のレート制限（HTTP 429）により CI が不安定になりやすい。ローカル・CI では定義 DB 同梱済みの公式 `clamav/clamav` イメージ（固定バージョンタグ）を `CLAMAV_NO_FRESHCLAMD=true` で起動し、空の Docker ボリュームを `/var/lib/clamav` にマウントして同梱定義 DB を隠蔽しないこと。本番 GKE ではサイドカー（または別更新ジョブ）で定期更新する。
+- **定義 DB 同梱イメージ（非 `_base` タグ）と `CLAMAV_NO_FRESHCLAMD=true`**: GitHub Actions 等の共有 IP から `freshclam` を毎回実行すると ClamAV CDN のレート制限（HTTP 429）により CI が不安定になりやすい。ローカル・CI では定義 DB が事前同梱された公式 `clamav/clamav` イメージの固定バージョンタグ（定義 DB 非同梱の `*_base` タグは使用しない）を `CLAMAV_NO_FRESHCLAMD=true` で起動し、空の Docker ボリュームを `/var/lib/clamav` にマウントして同梱定義 DB を隠蔽しないこと。本番 GKE ではサイドカー（または別更新ジョブ）で定期更新する。
 - **起動待機とメモリ要件**: `clamd` の定義 DB メモリ展開には約 30〜60 秒・メモリ約 1.2〜1.5GB を要するため、ヘルスチェックは組み込みの `clamdcheck.sh` を用いて `start_period: 90s`〜`120s` 程度を確保する。
 - **`StreamMaxLength` の整合**: `clamd.conf` の `StreamMaxLength` デフォルトは `25M`（25 MiB）であるため、将来の動画入稿（#43）で上限を引き上げる際は `WORKER_MAX_SCAN_SIZE_BYTES`・`cosm.upload.max-size-bytes`・`StreamMaxLength` の 3 者を必ず整合させる。
 
 ### 4.4 Windows 開発環境における Windows Defender 誤検知回避
 
 - 68 バイトの EICAR 標準テスト文字列をリポジトリ内のテストデータファイルや単一のソースコード文字列リテラルとしてコミットすると、Windows 開発環境の Windows Defender がリポジトリファイルや一時ファイルを即時隔離する。
-- 単体テスト・E2E スモークテスト（#65 / #67）では、**必ず実行時にメモリ上で分割文字列の連結または Base64 デコード等により動的生成し、ファイルシステムへ書き出さず HTTP `PUT` / `INSTREAM` へ直接流す**規約とする。
+- 単体テスト・E2E スモークテスト（#65 / #67）では、**必ず実行時にメモリ上で分割文字列の連結または分割 Base64 デコード等により 68 バイトの EICAR ペイロードを動的生成し、ファイルシステムへ一切書き出さず標準入力 / メモリバッファから HTTP `PUT` / `INSTREAM` へ直接流す**規約とする（E2E テストでは `image/png`・`sizeBytes=68` で署名付き URL を取得し、offset 0 先頭配置の動的生成 EICAR バイト列を直接 `PUT` することで、3.4 の `Infected` 最優先判定により実機 `clamd` のウイルス検知経路を検証する）。
 
 ---
 
