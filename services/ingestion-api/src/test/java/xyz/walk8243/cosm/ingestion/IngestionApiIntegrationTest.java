@@ -31,6 +31,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.junit.jupiter.Container;
@@ -100,6 +101,9 @@ class IngestionApiIntegrationTest {
 	@Autowired
 	private OutboxRelayPoller outboxRelayPoller;
 
+	@Autowired
+	private JdbcClient jdbcClient;
+
 	@DynamicPropertySource
 	static void registerProperties(DynamicPropertyRegistry registry) {
 		String base = "http://127.0.0.1:" + FAKE_GCP.getAddress().getPort();
@@ -119,6 +123,8 @@ class IngestionApiIntegrationTest {
 
 	@BeforeEach
 	void resetFakes() {
+		jdbcClient.sql("DELETE FROM outbox_events").update();
+		jdbcClient.sql("DELETE FROM objects").update();
 		STORED_OBJECTS.clear();
 		PUBLISHED_JOBS.clear();
 		RESULT_QUEUE.clear();
@@ -450,6 +456,7 @@ class IngestionApiIntegrationTest {
 		// 5. Unrecoverable poison message in the same DLQ batch must be acknowledged without failing valid items.
 		DLQ_QUEUE.add(new QueuedRawMessage("dlq-ack-poison", "d3", "!!!not-base64!!!", Map.of()));
 
+		assertEquals(4, outboxRelayPoller.pollOnce());
 		assertEquals(4, jobDlqPoller.pollOnce());
 		assertEquals(
 				List.of("dlq-ack-ready", "dlq-ack-partial", "dlq-ack-corrupt", "dlq-ack-poison"),

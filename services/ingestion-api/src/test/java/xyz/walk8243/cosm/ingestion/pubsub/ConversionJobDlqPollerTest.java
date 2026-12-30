@@ -11,10 +11,12 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 import xyz.walk8243.cosm.ingestion.config.CosmProperties;
+import xyz.walk8243.cosm.ingestion.repository.CosmObjectRepository;
 import xyz.walk8243.cosm.ingestion.service.ConversionJobDlqService;
 
 class ConversionJobDlqPollerTest {
@@ -164,18 +166,18 @@ class ConversionJobDlqPollerTest {
 								"{not-json",
 								Map.of("jobId", brokenJsonJobId.toString())
 						),
-						// 5. Invalid UUID in JSON rescued via attributes.jobId
+						// 5. Invalid UUID in JSON (including 36-char misplaced-hyphen string) rescued via attributes.jobId
 						new ReceivedPubSubMessage(
 								"ack-invalid-json-uuid",
 								"m5",
-								"{\"jobId\":\"not-a-uuid\"}",
+								"{\"jobId\":\"00001-0000001-0000001-00001-00000001\"}",
 								Map.of("jobId", invalidJsonUuidFallbackJobId.toString())
 						),
 						// 6. Unrecoverable poison (decode error + invalid attributes.jobId) is acked without DB write
 						ReceivedPubSubMessage.decodeFailure(
 								"ack-poison",
 								"m6",
-								Map.of("jobId", "invalid"),
+								Map.of("jobId", "00001-0000001-0000001-00001-00000001"),
 								"Invalid UTF-8 payload"
 						),
 						// 7. Transient DB outage leaves message unacknowledged
@@ -229,6 +231,31 @@ class ConversionJobDlqPollerTest {
 		assertTrue(markedReasons.get(brokenJsonJobId).contains("attributes.jobId"));
 		assertTrue(markedReasons.get(invalidJsonUuidFallbackJobId).contains("attributes.jobId"));
 		assertTrue(!markedReasons.containsKey(dbFailJobId));
+	}
+
+	@Test
+	void normalizesBlankDlqReasonInServiceAndDelegatesToRepository() {
+		AtomicReference<String> capturedReason = new AtomicReference<>();
+		AtomicInteger rowsToUpdate = new AtomicInteger(1);
+		CosmObjectRepository stubRepo = new CosmObjectRepository(null, null) {
+			@Override
+			public int markTypeFailed(UUID jobId, String errorMessage) {
+				capturedReason.set(errorMessage);
+				return rowsToUpdate.get();
+			}
+		};
+		ConversionJobDlqService service = new ConversionJobDlqService(stubRepo);
+		UUID jobId = UUID.randomUUID();
+
+		assertEquals(1, service.markDlqJobFailed(jobId, "   ", "m-blank"));
+		assertEquals(
+				"Conversion job moved to Cloud Pub/Sub DLQ after exceeding max delivery attempts",
+				capturedReason.get()
+		);
+
+		rowsToUpdate.set(0);
+		assertEquals(0, service.markDlqJobFailed(jobId, "  custom DLQ reason  ", "m-terminal"));
+		assertEquals("custom DLQ reason", capturedReason.get());
 	}
 
 }

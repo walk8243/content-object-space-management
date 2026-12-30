@@ -188,7 +188,11 @@ public class ConversionJobDlqPoller {
 			return null;
 		}
 		String trimmed = raw.trim();
-		if (trimmed.length() != CANONICAL_UUID_LENGTH) {
+		if (trimmed.length() != CANONICAL_UUID_LENGTH
+				|| trimmed.charAt(8) != '-'
+				|| trimmed.charAt(13) != '-'
+				|| trimmed.charAt(18) != '-'
+				|| trimmed.charAt(23) != '-') {
 			return null;
 		}
 		try {
