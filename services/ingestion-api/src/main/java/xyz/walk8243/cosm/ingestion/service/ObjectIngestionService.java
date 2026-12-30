@@ -10,17 +10,19 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.ObjectMapper;
 import xyz.walk8243.cosm.ingestion.config.CosmProperties;
 import xyz.walk8243.cosm.ingestion.domain.ConversionStatus;
 import xyz.walk8243.cosm.ingestion.domain.CosmObject;
 import xyz.walk8243.cosm.ingestion.domain.ObjectStatus;
 import xyz.walk8243.cosm.ingestion.domain.ObjectType;
-import xyz.walk8243.cosm.ingestion.exception.ConversionJobPublishException;
+import xyz.walk8243.cosm.ingestion.domain.OutboxEvent;
+import xyz.walk8243.cosm.ingestion.domain.OutboxStatus;
 import xyz.walk8243.cosm.ingestion.exception.ResourceNotFoundException;
 import xyz.walk8243.cosm.ingestion.exception.StorageUploadException;
 import xyz.walk8243.cosm.ingestion.pubsub.ConversionJobMessage;
-import xyz.walk8243.cosm.ingestion.pubsub.PubSubClient;
 import xyz.walk8243.cosm.ingestion.repository.CosmObjectRepository;
+import xyz.walk8243.cosm.ingestion.repository.OutboxEventRepository;
 import xyz.walk8243.cosm.ingestion.repository.SpaceRepository;
 import xyz.walk8243.cosm.ingestion.service.ImageFormatDetector.ImageFormat;
 import xyz.walk8243.cosm.ingestion.storage.StorageClient;
@@ -30,6 +32,7 @@ import xyz.walk8243.cosm.ingestion.storage.StorageClient;
 public class ObjectIngestionService {
 
 	private static final Logger log = LoggerFactory.getLogger(ObjectIngestionService.class);
+	static final String EVENT_TYPE_CONVERSION_JOB_REQUESTED = "conversion.job.requested";
 	private static final String TYPE_ORIGINAL = "original";
 	private static final String TYPE_THUMBNAIL_PNG = "thumbnail_png";
 	private static final String THUMBNAIL_FILENAME = "thumbnail.png";
@@ -39,8 +42,9 @@ public class ObjectIngestionService {
 
 	private final SpaceRepository spaceRepository;
 	private final CosmObjectRepository objectRepository;
+	private final OutboxEventRepository outboxEventRepository;
 	private final StorageClient storageClient;
-	private final PubSubClient pubSubClient;
+	private final ObjectMapper objectMapper;
 	private final TransactionTemplate transactionTemplate;
 	private final CosmProperties properties;
 
@@ -118,9 +122,6 @@ public class ObjectIngestionService {
 				List.of(originalType, thumbnailType)
 		);
 
-		transactionTemplate.executeWithoutResult(status ->
-				objectRepository.insertObjectWithTypes(cosmObject, cosmObject.types()));
-
 		ConversionJobMessage jobMessage = new ConversionJobMessage(
 				thumbnailJobId,
 				spaceId,
@@ -135,23 +136,54 @@ public class ObjectIngestionService {
 				now
 		);
 
+		UUID outboxEventId = UUID.randomUUID();
+		String rawJobPayload = objectMapper.writeValueAsString(jobMessage);
+		Map<String, String> outboxAttributes = new LinkedHashMap<>();
+		outboxAttributes.put("outboxEventId", outboxEventId.toString());
+		outboxAttributes.put("eventType", EVENT_TYPE_CONVERSION_JOB_REQUESTED);
+		outboxAttributes.put("jobId", thumbnailJobId.toString());
+		outboxAttributes.put("spaceId", spaceId.toString());
+		outboxAttributes.put("objectId", objectId.toString());
+		outboxAttributes.put("targetType", TYPE_THUMBNAIL_PNG);
+
+		OutboxEvent outboxEvent = new OutboxEvent(
+				outboxEventId,
+				EVENT_TYPE_CONVERSION_JOB_REQUESTED,
+				properties.pubsub().conversionJobsTopic(),
+				thumbnailJobId,
+				rawJobPayload,
+				outboxAttributes,
+				OutboxStatus.PENDING,
+				0,
+				properties.pubsub().outboxPoller().maxAttempts(),
+				now,
+				now,
+				now
+		);
+
 		try {
-			pubSubClient.publishJson(properties.pubsub().conversionJobsTopic(), jobMessage);
+			transactionTemplate.executeWithoutResult(status -> {
+				objectRepository.insertObjectWithTypes(cosmObject, cosmObject.types());
+				outboxEventRepository.insert(outboxEvent);
+			});
 		}
-		catch (RuntimeException ex) {
-			log.error("Failed to publish conversion job {} for object {}", thumbnailJobId, objectId, ex);
-			try {
-				objectRepository.markTypeFailed(
-						thumbnailJobId,
-						"Failed to publish conversion job: " + ex.getMessage());
-			}
-			catch (RuntimeException dbEx) {
-				log.error("Failed to mark job {} as failed after publish error", thumbnailJobId, dbEx);
-			}
-			throw new ConversionJobPublishException("Failed to enqueue conversion job", ex);
+		catch (RuntimeException dbEx) {
+			compensateDeleteUploadedObject(verifiedBucket, sourceObjectKey);
+			throw dbEx;
 		}
 
 		return cosmObject;
+	}
+
+	private void compensateDeleteUploadedObject(String bucket, String objectKey) {
+		try {
+			storageClient.deleteObject(bucket, objectKey);
+			log.info("Compensated uploaded object {} from bucket {} after DB transaction failure", objectKey, bucket);
+		}
+		catch (RuntimeException cleanupEx) {
+			log.warn("Failed to compensate delete uploaded object {} from bucket {} after DB transaction failure",
+					objectKey, bucket, cleanupEx);
+		}
 	}
 
 	public List<CosmObject> listObjects(UUID spaceId) {
