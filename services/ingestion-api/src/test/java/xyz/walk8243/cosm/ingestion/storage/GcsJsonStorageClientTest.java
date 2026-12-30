@@ -58,8 +58,9 @@ class GcsJsonStorageClientTest {
 					"cosm-local",
 					new CosmProperties.StorageProperties("http://127.0.0.1:" + port, "cosm-verified-local"),
 					new CosmProperties.UploadProperties(1024),
-					new CosmProperties.PubSubProperties("http://127.0.0.1:1", "t", "s",
+					new CosmProperties.PubSubProperties("http://127.0.0.1:1", "t", "s", "d",
 							new CosmProperties.ResultsPollerProperties(false, 1000, 10),
+							new CosmProperties.JobsDlqPollerProperties(false, 2000, 10),
 							CosmProperties.OutboxPollerProperties.defaults(),
 							CosmProperties.OutboxCleanupProperties.defaults()),
 					new CosmProperties.CorsProperties("http://localhost:3000")

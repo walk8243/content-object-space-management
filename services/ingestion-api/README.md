@@ -21,7 +21,9 @@ Spring Boot 4.2.1 / Java 25 (LTS) / Gradle（Kotlin DSL + Wrapper）で構築し
 非同期ジョブ発行・結果受信:
 - Outbox リレーポーラーが `outbox_events` テーブルから `FOR UPDATE SKIP LOCKED` とリース期限（`locked_until`）・`attempt_count` フェンシング制御で未送信/期限切れイベントを取得し、DB トランザクション外で `cosm-conversion-jobs` Topic へ Publish（Raw JSON + `attributes`、二重エンコード回避）します。一時失敗時は指数バックオフで再試行し、最大試行回数（`max-attempts`）超過時は同一トランザクション内で `outbox_events` と対象 `object_types`（終端状態ガード付き）を `failed` へ遷移させます。
 - Outbox クリーンアップスケジューラが保持期間（`retention-hours`）を超過した `published` レコードを CTE + `FOR UPDATE SKIP LOCKED` で定期バッチ削除します（`failed` は調査証跡として保持）。
-- バックグラウンドポーラーが Cloud Pub/Sub の `cosm-conversion-results-ingestion` Subscription から変換結果イベントを Pull し、対象 `job_id` の `object_types` を `ready` / `failed` にべき等更新して Acknowledge します。
+- バックグラウンドポーラー（`ConversionResultPoller`）が Cloud Pub/Sub の `cosm-conversion-results-ingestion` Subscription から変換結果・進捗イベントを Pull し、対象 `job_id` の `object_types` を単調状態遷移（`pending -> processing`、未終端から `ready` / `failed`）でべき等更新して Acknowledge します（`ready` / `failed` 到達後の遅延 `processing` や重複イベント・デコード不能メッセージも安全に Ack）。
+- バックグラウンドポーラー（`ConversionJobDlqPoller`）が Cloud Pub/Sub の `cosm-conversion-jobs-dlq-ingestion` Subscription を購読し、DLQ 到達メッセージから `jobId`（`JsonNode` 緩やかなルート抽出優先、破損時は `attributes.jobId` フォールバック）を取得して未終端 `object_types` を自動的に `status = 'failed'` へ遷移後に Acknowledge します（DB 一時障害時は未 Ack 待機、復元不能な Poison メッセージは構造化 `ERROR` ログ出力後に Ack）。
+- `GcpRestPubSubClient#pull` はメッセージ単位で Base64 / 厳密 UTF-8 デコード例外を隔離し、`attributes` と `ackId` を保持してバッチ全体の停止を防止します。
 
 ## 環境変数
 
@@ -36,8 +38,13 @@ Spring Boot 4.2.1 / Java 25 (LTS) / Gradle（Kotlin DSL + Wrapper）で構築し
 | `PUBSUB_EMULATOR_HOST` | `https://pubsub.googleapis.com` | Cloud Pub/Sub エンドポイント（エミュレータ例: `localhost:8085`） |
 | `PUBSUB_TOPIC_CONVERSION_JOBS` | `cosm-conversion-jobs` | 変換ジョブ要求 Topic 名 |
 | `PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS` | `cosm-conversion-results-ingestion` | 変換結果通知 Subscription 名 |
+| `PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ` | `cosm-conversion-jobs-dlq-ingestion` | 変換ジョブ DLQ Subscription 名 |
 | `COSM_PUBSUB_RESULTS_POLLER_ENABLED` | `true` | 結果イベント Pull ポーラー有効/無効 |
 | `COSM_PUBSUB_RESULTS_POLLER_DELAY_MS` | `1000` | 結果イベントポーリング間隔（ミリ秒） |
+| `COSM_PUBSUB_RESULTS_POLLER_MAX_MESSAGES` | `10` | 結果イベント 1 回あたり Pull 最大件数 |
+| `COSM_PUBSUB_JOBS_DLQ_POLLER_ENABLED` | `true` | 変換ジョブ DLQ Pull ポーラー有効/無効 |
+| `COSM_PUBSUB_JOBS_DLQ_POLLER_DELAY_MS` | `2000` | 変換ジョブ DLQ ポーリング間隔（ミリ秒） |
+| `COSM_PUBSUB_JOBS_DLQ_POLLER_MAX_MESSAGES` | `10` | 変換ジョブ DLQ 1 回あたり Pull 最大件数 |
 | `COSM_PUBSUB_OUTBOX_POLLER_ENABLED` | `true` | Outbox リレーポーラー有効/無効 |
 | `COSM_PUBSUB_OUTBOX_POLLER_DELAY_MS` | `500` | Outbox リレーポーリング間隔（ミリ秒） |
 | `COSM_PUBSUB_OUTBOX_POLLER_BATCH_SIZE` | `20` | 1 回の Claim で取得する最大件数 |

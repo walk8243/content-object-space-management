@@ -50,6 +50,7 @@ import xyz.walk8243.cosm.ingestion.service.OutboxRelayService;
 		webEnvironment = SpringBootTest.WebEnvironment.NONE,
 		properties = {
 				"cosm.pubsub.results-poller.enabled=false",
+				"cosm.pubsub.jobs-dlq-poller.enabled=false",
 				"cosm.pubsub.outbox-poller.enabled=false",
 				"cosm.pubsub.outbox-cleanup.enabled=false",
 				"cosm.pubsub.outbox-poller.max-attempts=3",

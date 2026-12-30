@@ -83,6 +83,13 @@ public class ConversionResultPoller {
 
 		List<String> ackIds = new ArrayList<>();
 		for (ReceivedPubSubMessage message : messages) {
+			if (message.hasDecodeError()) {
+				log.warn("Discarding undecodable conversion result messageId={}: {}",
+						message.messageId(), message.decodeError());
+				ackIds.add(message.ackId());
+				continue;
+			}
+
 			ConversionResultMessage parsed;
 			try {
 				parsed = objectMapper.readValue(message.data(), ConversionResultMessage.class);

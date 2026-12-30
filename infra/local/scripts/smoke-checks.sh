@@ -10,6 +10,10 @@ GCS_BUCKET_VERIFIED="${GCS_BUCKET_VERIFIED:-cosm-verified-local}"
 
 PUBSUB_TOPIC_CONVERSION_JOBS="${PUBSUB_TOPIC_CONVERSION_JOBS:-cosm-conversion-jobs}"
 PUBSUB_SUBSCRIPTION_CONVERSION_JOBS="${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS:-cosm-conversion-jobs-worker}"
+PUBSUB_TOPIC_CONVERSION_JOBS_DLQ="${PUBSUB_TOPIC_CONVERSION_JOBS_DLQ:-cosm-conversion-jobs-dlq}"
+PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ="${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ:-cosm-conversion-jobs-dlq-ingestion}"
+PUBSUB_JOBS_ACK_DEADLINE_SECONDS="${PUBSUB_JOBS_ACK_DEADLINE_SECONDS:-60}"
+PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS="${PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS:-5}"
 PUBSUB_TOPIC_CONVERSION_RESULTS="${PUBSUB_TOPIC_CONVERSION_RESULTS:-cosm-conversion-results}"
 PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS="${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS:-cosm-conversion-results-ingestion}"
 
@@ -98,7 +102,7 @@ verify_pubsub_resources() {
   status="$(http_req "${PUBSUB_EMULATOR_URL}/v1/projects/${GCP_PROJECT_ID}/topics")"
   assert_status "List Pub/Sub topics" "${status}" 200
 
-  for topic in "${PUBSUB_TOPIC_CONVERSION_JOBS}" "${PUBSUB_TOPIC_CONVERSION_RESULTS}"; do
+  for topic in "${PUBSUB_TOPIC_CONVERSION_JOBS}" "${PUBSUB_TOPIC_CONVERSION_JOBS_DLQ}" "${PUBSUB_TOPIC_CONVERSION_RESULTS}"; do
     full_name="projects/${GCP_PROJECT_ID}/topics/${topic}"
     if ! grep -Fq "\"${full_name}\"" "${RESP_FILE}"; then
       dump_response
@@ -111,7 +115,7 @@ verify_pubsub_resources() {
   status="$(http_req "${PUBSUB_EMULATOR_URL}/v1/projects/${GCP_PROJECT_ID}/subscriptions")"
   assert_status "List Pub/Sub subscriptions" "${status}" 200
 
-  for sub in "${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}" "${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS}"; do
+  for sub in "${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}" "${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ}" "${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS}"; do
     full_name="projects/${GCP_PROJECT_ID}/subscriptions/${sub}"
     if ! grep -Fq "\"${full_name}\"" "${RESP_FILE}"; then
       dump_response
@@ -119,6 +123,48 @@ verify_pubsub_resources() {
     fi
     log "Verified Pub/Sub subscription exists: ${full_name}"
   done
+}
+
+verify_jobs_subscription_policy() {
+  sub_url="${PUBSUB_EMULATOR_URL}/v1/projects/${GCP_PROJECT_ID}/subscriptions/${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}"
+  dlq_topic_full="projects/${GCP_PROJECT_ID}/topics/${PUBSUB_TOPIC_CONVERSION_JOBS_DLQ}"
+
+  log "Checking policy on subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}'..."
+  status="$(http_req "${sub_url}")"
+  assert_status "Get ${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS} metadata" "${status}" 200
+
+  if ! grep -Eq "\"ackDeadlineSeconds\"[[:space:]]*:[[:space:]]*${PUBSUB_JOBS_ACK_DEADLINE_SECONDS}([^0-9]|$)" "${RESP_FILE}"; then
+    dump_response
+    fail "Expected ackDeadlineSeconds=${PUBSUB_JOBS_ACK_DEADLINE_SECONDS} on '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}'."
+  fi
+  if ! grep -Eq "\"deadLetterTopic\"[[:space:]]*:[[:space:]]*\"${dlq_topic_full}\"" "${RESP_FILE}"; then
+    dump_response
+    fail "Expected deadLetterTopic='${dlq_topic_full}' on '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}'."
+  fi
+  if ! grep -Eq "\"maxDeliveryAttempts\"[[:space:]]*:[[:space:]]*${PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS}([^0-9]|$)" "${RESP_FILE}"; then
+    dump_response
+    fail "Expected maxDeliveryAttempts=${PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS} on '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}'."
+  fi
+  log "Verified policy on '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' (ackDeadlineSeconds=${PUBSUB_JOBS_ACK_DEADLINE_SECONDS}, maxDeliveryAttempts=${PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS})."
+}
+
+verify_jobs_subscription_conflict_sync() {
+  sub_url="${PUBSUB_EMULATOR_URL}/v1/projects/${GCP_PROJECT_ID}/subscriptions/${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}"
+  topic_full="projects/${GCP_PROJECT_ID}/topics/${PUBSUB_TOPIC_CONVERSION_JOBS}"
+
+  log "Verifying 409 Conflict policy sync for '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}'..."
+  status="$(http_req -X DELETE "${sub_url}")"
+  assert_status "Delete ${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS} before stale recreate" "${status}" 200 204
+
+  status="$(http_req -X PUT \
+    -H 'Content-Type: application/json' \
+    -d "{\"topic\":\"${topic_full}\",\"ackDeadlineSeconds\":10}" \
+    "${sub_url}")"
+  assert_status "Recreate stale ${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}" "${status}" 200 201
+
+  sh /scripts/init-emulators.sh
+  verify_jobs_subscription_policy
+  log "Verified 409 Conflict policy sync restored '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' settings."
 }
 
 verify_pubsub_roundtrip() {
@@ -176,7 +222,10 @@ verify_pubsub_roundtrip() {
 main() {
   verify_gcs
   verify_pubsub_resources
+  verify_jobs_subscription_policy
+  verify_jobs_subscription_conflict_sync
   verify_pubsub_roundtrip "${PUBSUB_TOPIC_CONVERSION_JOBS}" "${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}" "Y29zbS1zbW9rZS1qb2Jz"
+  verify_pubsub_roundtrip "${PUBSUB_TOPIC_CONVERSION_JOBS_DLQ}" "${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ}" "Y29zbS1zbW9rZS1kbHE="
   verify_pubsub_roundtrip "${PUBSUB_TOPIC_CONVERSION_RESULTS}" "${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS}" "Y29zbS1zbW9rZS1yZXN1bHRz"
   log "All Cloud Storage and Cloud Pub/Sub API checks passed."
 }

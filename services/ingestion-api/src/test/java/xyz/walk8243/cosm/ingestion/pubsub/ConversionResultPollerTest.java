@@ -28,7 +28,9 @@ class ConversionResultPollerTest {
 						"http://127.0.0.1:8085",
 						"cosm-conversion-jobs",
 						"cosm-conversion-results-ingestion",
+						"cosm-conversion-jobs-dlq-ingestion",
 						new CosmProperties.ResultsPollerProperties(true, 1000L, 10),
+						new CosmProperties.JobsDlqPollerProperties(false, 2000L, 10),
 						CosmProperties.OutboxPollerProperties.defaults(),
 						CosmProperties.OutboxCleanupProperties.defaults()
 				),
@@ -121,6 +123,7 @@ class ConversionResultPollerTest {
 			@Override
 			public List<ReceivedPubSubMessage> pull(String subscription, int maxMessages) {
 				return List.of(
+						ReceivedPubSubMessage.decodeFailure("ack-bad-b64", "m0", Map.of(), "Invalid Base64 payload"),
 						new ReceivedPubSubMessage("ack-invalid-json", "m1", "{broken"),
 						new ReceivedPubSubMessage("ack-null-literal", "m2", "null"),
 						new ReceivedPubSubMessage("ack-missing-fields", "m3", "{\"status\":\"ready\"}"),
@@ -151,8 +154,10 @@ class ConversionResultPollerTest {
 				pubSubClient, objectMapper, service, testProperties());
 
 		int acknowledgedCount = poller.pollOnce();
-		assertEquals(4, acknowledgedCount);
-		assertEquals(List.of("ack-invalid-json", "ack-null-literal", "ack-missing-fields", "ack-ok"), acked);
+		assertEquals(5, acknowledgedCount);
+		assertEquals(
+				List.of("ack-bad-b64", "ack-invalid-json", "ack-null-literal", "ack-missing-fields", "ack-ok"),
+				acked);
 		assertEquals(List.of(okJobId), appliedJobs);
 	}
 

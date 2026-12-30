@@ -40,7 +40,9 @@ class OutboxRelayPollerTest {
 						"http://127.0.0.1:8085",
 						"cosm-conversion-jobs",
 						"cosm-conversion-results-ingestion",
+						"cosm-conversion-jobs-dlq-ingestion",
 						new CosmProperties.ResultsPollerProperties(false, 1000L, 10),
+						new CosmProperties.JobsDlqPollerProperties(false, 2000L, 10),
 						new CosmProperties.OutboxPollerProperties(true, 500L, 20, leaseDurationMs, 3, 1_000L, 5_000L),
 						CosmProperties.OutboxCleanupProperties.defaults()
 				),

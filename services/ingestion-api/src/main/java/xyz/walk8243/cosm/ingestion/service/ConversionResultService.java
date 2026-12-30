@@ -53,6 +53,17 @@ public class ConversionResultService {
 
 		String normalizedStatus = result.status().trim().toLowerCase(java.util.Locale.ROOT);
 		switch (normalizedStatus) {
+			case "processing" -> {
+				int updated = objectRepository.markTypeProcessing(result.jobId());
+				if (updated > 0) {
+					log.info("Applied processing conversion status for jobId={} (updatedRows={})",
+							result.jobId(), updated);
+				}
+				else {
+					log.debug("Skipped non-pending processing conversion status for jobId={} (currentStatus={})",
+							result.jobId(), existing.status().value());
+				}
+			}
 			case "ready" -> {
 				if (result.outputObjectKey() == null || result.outputObjectKey().isBlank()) {
 					log.warn("Ready conversion result missing outputObjectKey for jobId={}, marking failed",
