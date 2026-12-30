@@ -24,6 +24,10 @@ $SmokeEnv = [ordered]@{
     GCS_BUCKET_VERIFIED                  = 'cosm-verified-local'
     PUBSUB_TOPIC_CONVERSION_JOBS         = 'cosm-conversion-jobs'
     PUBSUB_SUBSCRIPTION_CONVERSION_JOBS  = 'cosm-conversion-jobs-worker'
+    PUBSUB_TOPIC_CONVERSION_JOBS_DLQ     = 'cosm-conversion-jobs-dlq'
+    PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ = 'cosm-conversion-jobs-dlq-ingestion'
+    PUBSUB_JOBS_ACK_DEADLINE_SECONDS     = '60'
+    PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS    = '5'
     PUBSUB_TOPIC_CONVERSION_RESULTS      = 'cosm-conversion-results'
     PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS = 'cosm-conversion-results-ingestion'
 }

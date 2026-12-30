@@ -37,10 +37,13 @@ Docker Compose v2 を用いて、COSM のローカル開発に必要な GCP マ�
 - `cosm-verified-local` — Verified（本番検証済み）バケット
 
 ### Cloud Pub/Sub Topic / Subscription
-| 用途 | Topic | Pull Subscription |
-| :--- | :--- | :--- |
-| 変換ジョブ要求（Ingestion API → Conversion Worker） | `cosm-conversion-jobs` | `cosm-conversion-jobs-worker` |
-| 変換結果通知（Conversion Worker → Ingestion API） | `cosm-conversion-results` | `cosm-conversion-results-ingestion` |
+| 用途 | Topic | Pull Subscription | 主な設定 |
+| :--- | :--- | :--- | :--- |
+| 変換ジョブ要求（Ingestion API → Conversion Worker） | `cosm-conversion-jobs` | `cosm-conversion-jobs-worker` | `ackDeadlineSeconds=60`, `deadLetterPolicy`（`cosm-conversion-jobs-dlq`, `maxDeliveryAttempts=5`）, `retryPolicy`（`10s`〜`300s`） |
+| 変換ジョブ Dead Letter（上限超過・Poison 退避） | `cosm-conversion-jobs-dlq` | `cosm-conversion-jobs-dlq-ingestion` | Ingestion API が購読して未終端ジョブを自動 `failed` 反映 |
+| 変換結果通知（Conversion Worker → Ingestion API） | `cosm-conversion-results` | `cosm-conversion-results-ingestion` | デフォルト設定 |
+
+`init-emulators.sh` は `deadLetterPolicy` 参照先の未存在（`404`）および未購読 DLQ への転送消失を防ぐため、`cosm-conversion-jobs` Topic → `cosm-conversion-jobs-dlq` Topic → `cosm-conversion-jobs-dlq-ingestion` Subscription → `cosm-conversion-jobs-worker` Subscription の順で初期化します。既存サブスクリプションが既に存在し `PUT` が `HTTP 409` を返した場合は、REST v1 `PATCH`（`UpdateSubscriptionRequest` + `updateMask`）でポリシーを冪等に同期します（エミュレータ側で `PATCH` が非対応ステータスを返した場合は `GET` 差分確認のうえ不一致時のみ再作成フォールバックを実行）。
 
 ## 前提条件
 
@@ -166,7 +169,7 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/smoke-test.ps1
 3. `emulator-init` 再実行による初期化べき等性（HTTP `409` 許容・exit `0`）
 4. PostgreSQL クエリ疎通（`SELECT 1` の結果が `1`）
 5. Cloud Storage エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 2 バケット存在確認、アップロード（POST）→ ダウンロード内容一致（GET）→ 削除（DELETE）→ 削除後 HTTP `404` 確認
-6. Cloud Pub/Sub エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 2 Topic / 2 Subscription 存在確認、両系統（`cosm-conversion-jobs` / `cosm-conversion-results`）の Publish → Pull 内容一致 → Acknowledge → 再 Pull 空キュー確認
+6. Cloud Pub/Sub エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 3 Topic / 3 Subscription 存在確認、`cosm-conversion-jobs-worker` の `ackDeadlineSeconds=60` / `deadLetterPolicy` 設定確認および `409 Conflict` 時の冪等ポリシー同期確認、全 3 系統（`cosm-conversion-jobs` / `cosm-conversion-jobs-dlq` / `cosm-conversion-results`）の Publish → Pull 内容一致 → Acknowledge → 再 Pull 空キュー確認
 7. ホスト公開ポート到達性（PostgreSQL ポートバインド、Cloud Storage / Cloud Pub/Sub HTTP エンドポイント疎通）
 
 ## 最小 E2E 自動スモークテスト（`--profile app`）
