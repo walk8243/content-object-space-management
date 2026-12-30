@@ -23,6 +23,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 		webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
 		properties = {
 				"cosm.pubsub.results-poller.enabled=false",
+				"cosm.pubsub.jobs-dlq-poller.enabled=false",
 				"cosm.pubsub.outbox-poller.enabled=false",
 				"cosm.pubsub.outbox-cleanup.enabled=false"
 		}

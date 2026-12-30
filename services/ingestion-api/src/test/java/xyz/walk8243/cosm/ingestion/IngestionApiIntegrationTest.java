@@ -39,6 +39,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
+import xyz.walk8243.cosm.ingestion.pubsub.ConversionJobDlqPoller;
 import xyz.walk8243.cosm.ingestion.pubsub.ConversionResultPoller;
 import xyz.walk8243.cosm.ingestion.pubsub.OutboxRelayPoller;
 
@@ -47,6 +48,7 @@ import xyz.walk8243.cosm.ingestion.pubsub.OutboxRelayPoller;
 		webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
 		properties = {
 				"cosm.pubsub.results-poller.enabled=false",
+				"cosm.pubsub.jobs-dlq-poller.enabled=false",
 				"cosm.pubsub.outbox-poller.enabled=false",
 				"cosm.pubsub.outbox-cleanup.enabled=false",
 				"cosm.pubsub.outbox-poller.initial-backoff-ms=1000",
@@ -75,7 +77,9 @@ class IngestionApiIntegrationTest {
 	private static final Map<String, byte[]> STORED_OBJECTS = new ConcurrentHashMap<>();
 	private static final List<String> PUBLISHED_JOBS = new CopyOnWriteArrayList<>();
 	private static final List<QueuedResult> RESULT_QUEUE = new CopyOnWriteArrayList<>();
+	private static final List<QueuedRawMessage> DLQ_QUEUE = new CopyOnWriteArrayList<>();
 	private static final List<String> ACKNOWLEDGED_IDS = new CopyOnWriteArrayList<>();
+	private static final List<String> DLQ_ACKNOWLEDGED_IDS = new CopyOnWriteArrayList<>();
 	private static final AtomicBoolean FAIL_STORAGE = new AtomicBoolean(false);
 	private static final AtomicBoolean FAIL_PUBLISH = new AtomicBoolean(false);
 	private static final HttpServer FAKE_GCP = startFakeGcpServer();
@@ -91,6 +95,9 @@ class IngestionApiIntegrationTest {
 	private ConversionResultPoller resultPoller;
 
 	@Autowired
+	private ConversionJobDlqPoller jobDlqPoller;
+
+	@Autowired
 	private OutboxRelayPoller outboxRelayPoller;
 
 	@DynamicPropertySource
@@ -102,6 +109,7 @@ class IngestionApiIntegrationTest {
 		registry.add("cosm.gcp-project-id", () -> "cosm-local");
 		registry.add("cosm.pubsub.conversion-jobs-topic", () -> "cosm-conversion-jobs");
 		registry.add("cosm.pubsub.conversion-results-subscription", () -> "cosm-conversion-results-ingestion");
+		registry.add("cosm.pubsub.conversion-jobs-dlq-subscription", () -> "cosm-conversion-jobs-dlq-ingestion");
 	}
 
 	@AfterAll
@@ -114,7 +122,9 @@ class IngestionApiIntegrationTest {
 		STORED_OBJECTS.clear();
 		PUBLISHED_JOBS.clear();
 		RESULT_QUEUE.clear();
+		DLQ_QUEUE.clear();
 		ACKNOWLEDGED_IDS.clear();
+		DLQ_ACKNOWLEDGED_IDS.clear();
 		FAIL_STORAGE.set(false);
 		FAIL_PUBLISH.set(false);
 	}
@@ -338,6 +348,132 @@ class IngestionApiIntegrationTest {
 		}
 	}
 
+	@Test
+	void enforcesMonotonicProcessingTransitionsAndAppliesDlqFailuresWithPoisonIsolation() throws Exception {
+		// 1. Normal progression: pending -> processing -> ready, then ignore delayed processing and late DLQ.
+		JsonNode normalCreated = uploadMultipart(DEFAULT_SPACE_ID, "monotonic.png", "image/png", MINIMAL_PNG, 201);
+		String normalObjectId = normalCreated.path("id").asString();
+		String normalJobId = findType(normalCreated.path("types"), "thumbnail_png").path("jobId").asString();
+		String normalTargetKey = DEFAULT_SPACE_ID + "/" + normalObjectId + "/thumbnail_png/"
+				+ normalJobId + "/thumbnail.png";
+
+		RESULT_QUEUE.add(new QueuedResult("ack-proc-1", "r1", JSON.writeValueAsString(Map.of(
+				"jobId", normalJobId,
+				"spaceId", DEFAULT_SPACE_ID.toString(),
+				"objectId", normalObjectId,
+				"targetType", "thumbnail_png",
+				"status", "processing"
+		))));
+		assertEquals(1, resultPoller.pollOnce());
+		JsonNode processingView = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + normalObjectId);
+		assertEquals("processing", findType(processingView.path("types"), "thumbnail_png").path("status").asString());
+
+		RESULT_QUEUE.add(new QueuedResult("ack-ready-normal", "r2", JSON.writeValueAsString(Map.ofEntries(
+				Map.entry("jobId", normalJobId),
+				Map.entry("spaceId", DEFAULT_SPACE_ID.toString()),
+				Map.entry("objectId", normalObjectId),
+				Map.entry("targetType", "thumbnail_png"),
+				Map.entry("status", "ready"),
+				Map.entry("outputBucket", "cosm-verified-local"),
+				Map.entry("outputObjectKey", normalTargetKey),
+				Map.entry("outputFilename", "thumbnail.png"),
+				Map.entry("contentType", "image/png"),
+				Map.entry("sizeBytes", 2048),
+				Map.entry("width", 320),
+				Map.entry("height", 240)
+		))));
+		RESULT_QUEUE.add(new QueuedResult("ack-proc-late", "r3", JSON.writeValueAsString(Map.of(
+				"jobId", normalJobId,
+				"status", "processing"
+		))));
+		assertEquals(2, resultPoller.pollOnce());
+		assertTrue(ACKNOWLEDGED_IDS.containsAll(List.of("ack-proc-1", "ack-ready-normal", "ack-proc-late")));
+
+		JsonNode readyView = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + normalObjectId);
+		JsonNode readyThumb = findType(readyView.path("types"), "thumbnail_png");
+		assertEquals("ready", readyThumb.path("status").asString());
+		assertEquals(normalTargetKey, readyThumb.path("storageObjectKey").asString());
+
+		// Late DLQ event for already-ready job must not overwrite terminal status.
+		String normalPayloadB64 = Base64.getEncoder()
+				.encodeToString(("{\"jobId\":\"" + normalJobId + "\"}").getBytes(StandardCharsets.UTF_8));
+		DLQ_QUEUE.add(new QueuedRawMessage("dlq-ack-ready", "d0", normalPayloadB64, Map.of()));
+
+		// 2. Direct pending -> ready (skipping processing), followed by delayed processing.
+		JsonNode skipCreated = uploadMultipart(DEFAULT_SPACE_ID, "skip-proc.png", "image/png", MINIMAL_PNG, 201);
+		String skipObjectId = skipCreated.path("id").asString();
+		String skipJobId = findType(skipCreated.path("types"), "thumbnail_png").path("jobId").asString();
+		RESULT_QUEUE.add(new QueuedResult("ack-skip-ready", "r4", JSON.writeValueAsString(Map.of(
+				"jobId", skipJobId,
+				"status", "ready",
+				"outputObjectKey", DEFAULT_SPACE_ID + "/" + skipObjectId + "/thumbnail_png/" + skipJobId + "/thumbnail.png"
+		))));
+		RESULT_QUEUE.add(new QueuedResult("ack-skip-proc-late", "r5", JSON.writeValueAsString(Map.of(
+				"jobId", skipJobId,
+				"status", "processing"
+		))));
+		assertEquals(2, resultPoller.pollOnce());
+		JsonNode skipView = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + skipObjectId);
+		assertEquals("ready", findType(skipView.path("types"), "thumbnail_png").path("status").asString());
+
+		// 3. DLQ auto-failed from pending via partial JSON (non-object params).
+		JsonNode partialCreated = uploadMultipart(DEFAULT_SPACE_ID, "dlq-partial.png", "image/png", MINIMAL_PNG, 201);
+		String partialObjectId = partialCreated.path("id").asString();
+		String partialJobId = findType(partialCreated.path("types"), "thumbnail_png").path("jobId").asString();
+		String partialB64 = Base64.getEncoder().encodeToString(
+				("{\"jobId\":\"" + partialJobId + "\",\"params\":123}").getBytes(StandardCharsets.UTF_8));
+		DLQ_QUEUE.add(new QueuedRawMessage("dlq-ack-partial", "d1", partialB64, Map.of()));
+
+		// 4. DLQ auto-failed from processing via corrupted Base64 + attributes.jobId fallback.
+		JsonNode corruptCreated = uploadMultipart(DEFAULT_SPACE_ID, "dlq-corrupt.png", "image/png", MINIMAL_PNG, 201);
+		String corruptObjectId = corruptCreated.path("id").asString();
+		String corruptJobId = findType(corruptCreated.path("types"), "thumbnail_png").path("jobId").asString();
+		RESULT_QUEUE.add(new QueuedResult("ack-corrupt-proc", "r6", JSON.writeValueAsString(Map.of(
+				"jobId", corruptJobId,
+				"status", "processing"
+		))));
+		assertEquals(1, resultPoller.pollOnce());
+		assertEquals("processing", findType(
+				getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + corruptObjectId).path("types"),
+				"thumbnail_png").path("status").asString());
+
+		DLQ_QUEUE.add(new QueuedRawMessage(
+				"dlq-ack-corrupt",
+				"d2",
+				"!!!not-base64!!!",
+				Map.of(
+						"jobId", corruptJobId,
+						"CloudPubSubDeadLetterSourceDeliveryCount", "5"
+				)
+		));
+
+		// 5. Unrecoverable poison message in the same DLQ batch must be acknowledged without failing valid items.
+		DLQ_QUEUE.add(new QueuedRawMessage("dlq-ack-poison", "d3", "!!!not-base64!!!", Map.of()));
+
+		assertEquals(4, jobDlqPoller.pollOnce());
+		assertEquals(
+				List.of("dlq-ack-ready", "dlq-ack-partial", "dlq-ack-corrupt", "dlq-ack-poison"),
+				DLQ_ACKNOWLEDGED_IDS
+		);
+
+		assertEquals("ready", findType(
+				getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + normalObjectId).path("types"),
+				"thumbnail_png").path("status").asString());
+
+		JsonNode partialThumb = findType(
+				getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + partialObjectId).path("types"),
+				"thumbnail_png");
+		assertEquals("failed", partialThumb.path("status").asString());
+		assertTrue(partialThumb.path("errorMessage").asString().contains("DLQ"));
+
+		JsonNode corruptThumb = findType(
+				getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + corruptObjectId).path("types"),
+				"thumbnail_png");
+		assertEquals("failed", corruptThumb.path("status").asString());
+		assertTrue(corruptThumb.path("errorMessage").asString().contains("5 delivery attempts"));
+		assertTrue(corruptThumb.path("errorMessage").asString().contains("attributes.jobId"));
+	}
+
 	private JsonNode getJson(String path) throws Exception {
 		try (HttpClient client = HttpClient.newHttpClient()) {
 			HttpResponse<String> response = client.send(
@@ -440,6 +576,34 @@ class IngestionApiIntegrationTest {
 						}
 						sendJson(exchange, 200, "{}");
 					});
+			server.createContext("/v1/projects/cosm-local/subscriptions/cosm-conversion-jobs-dlq-ingestion:pull",
+					exchange -> {
+						exchange.getRequestBody().readAllBytes();
+						if (DLQ_QUEUE.isEmpty()) {
+							sendJson(exchange, 200, "{}");
+							return;
+						}
+						List<Map<String, Object>> items = new CopyOnWriteArrayList<>();
+						while (!DLQ_QUEUE.isEmpty()) {
+							QueuedRawMessage item = DLQ_QUEUE.remove(0);
+							Map<String, Object> msg = new java.util.LinkedHashMap<>();
+							msg.put("messageId", item.messageId());
+							msg.put("data", item.rawBase64Data());
+							if (!item.attributes().isEmpty()) {
+								msg.put("attributes", item.attributes());
+							}
+							items.add(Map.of("ackId", item.ackId(), "message", msg));
+						}
+						sendJson(exchange, 200, JSON.writeValueAsString(Map.of("receivedMessages", items)));
+					});
+			server.createContext("/v1/projects/cosm-local/subscriptions/cosm-conversion-jobs-dlq-ingestion:acknowledge",
+					exchange -> {
+						JsonNode root = JSON.readTree(exchange.getRequestBody().readAllBytes());
+						for (JsonNode id : root.path("ackIds")) {
+							DLQ_ACKNOWLEDGED_IDS.add(id.asString());
+						}
+						sendJson(exchange, 200, "{}");
+					});
 			server.start();
 			return server;
 		}
@@ -471,6 +635,14 @@ class IngestionApiIntegrationTest {
 	}
 
 	private record QueuedResult(String ackId, String messageId, String data) {
+	}
+
+	private record QueuedRawMessage(
+			String ackId,
+			String messageId,
+			String rawBase64Data,
+			Map<String, String> attributes
+	) {
 	}
 
 }

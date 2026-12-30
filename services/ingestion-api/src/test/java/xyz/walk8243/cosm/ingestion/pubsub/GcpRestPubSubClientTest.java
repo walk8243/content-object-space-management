@@ -72,7 +72,9 @@ class GcpRestPubSubClientTest {
 					new CosmProperties.UploadProperties(1024),
 					new CosmProperties.PubSubProperties("127.0.0.1:" + port, "cosm-conversion-jobs",
 							"cosm-conversion-results-ingestion",
+							"cosm-conversion-jobs-dlq-ingestion",
 							new CosmProperties.ResultsPollerProperties(false, 1000, 10),
+							new CosmProperties.JobsDlqPollerProperties(false, 2000, 10),
 							CosmProperties.OutboxPollerProperties.defaults(),
 							CosmProperties.OutboxCleanupProperties.defaults()),
 					new CosmProperties.CorsProperties("http://localhost:3000")
@@ -146,6 +148,115 @@ class GcpRestPubSubClientTest {
 
 			client.acknowledge("cosm-conversion-results-ingestion", List.of("ack-1"));
 			assertTrue(ackBody.get().contains("\"ack-1\""));
+		}
+		finally {
+			server.stop(0);
+		}
+	}
+
+	@Test
+	void isolatesPerMessageBase64AndUtf8DecodeErrorsAndExtractsAttributes() throws IOException {
+		String validJson = "{\"jobId\":\"11111111-1111-1111-1111-111111111111\"}";
+		String validBase64 = Base64.getEncoder().encodeToString(validJson.getBytes(StandardCharsets.UTF_8));
+		String invalidUtf8Base64 = Base64.getEncoder().encodeToString(new byte[] { (byte) 0xFF, (byte) 0xFE });
+
+		String responseJson = objectMapper.writeValueAsString(Map.of(
+				"receivedMessages", List.of(
+						Map.of(
+								"ackId", "ack-valid",
+								"message", Map.of(
+										"messageId", "m-valid",
+										"data", validBase64,
+										"attributes", Map.of(
+												"jobId", "11111111-1111-1111-1111-111111111111",
+												"CloudPubSubDeadLetterSourceDeliveryCount", "5"
+										)
+								)
+						),
+						Map.of(
+								"ackId", "ack-bad-b64",
+								"message", Map.of(
+										"messageId", "m-bad-b64",
+										"data", "!!!not-base64!!!",
+										"attributes", Map.of("jobId", "22222222-2222-2222-2222-222222222222")
+								)
+						),
+						Map.of(
+								"ackId", "ack-bad-utf8",
+								"message", Map.of(
+										"messageId", "m-bad-utf8",
+										"data", invalidUtf8Base64,
+										"attributes", Map.of("jobId", "33333333-3333-3333-3333-333333333333")
+								)
+						),
+						Map.of(
+								"ackId", "ack-empty",
+								"message", Map.of(
+										"messageId", "m-empty",
+										"attributes", Map.of("jobId", "44444444-4444-4444-4444-444444444444")
+								)
+						)
+				)
+		));
+
+		HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		server.createContext("/v1/projects/cosm-local/subscriptions/cosm-conversion-jobs-dlq-ingestion:pull",
+				exchange -> {
+					exchange.getRequestBody().readAllBytes();
+					byte[] resp = responseJson.getBytes(StandardCharsets.UTF_8);
+					exchange.getResponseHeaders().add("Content-Type", "application/json");
+					exchange.sendResponseHeaders(200, resp.length);
+					exchange.getResponseBody().write(resp);
+					exchange.close();
+				});
+		server.start();
+
+		try {
+			int port = server.getAddress().getPort();
+			CosmProperties properties = new CosmProperties(
+					"cosm-local",
+					new CosmProperties.StorageProperties("http://127.0.0.1:1", "cosm-verified-local"),
+					new CosmProperties.UploadProperties(1024),
+					new CosmProperties.PubSubProperties("http://127.0.0.1:" + port, "cosm-conversion-jobs",
+							"cosm-conversion-results-ingestion",
+							"cosm-conversion-jobs-dlq-ingestion",
+							new CosmProperties.ResultsPollerProperties(false, 1000, 10),
+							new CosmProperties.JobsDlqPollerProperties(false, 2000, 10),
+							CosmProperties.OutboxPollerProperties.defaults(),
+							CosmProperties.OutboxCleanupProperties.defaults()),
+					new CosmProperties.CorsProperties("http://localhost:3000")
+			);
+			GcpRestPubSubClient client = new GcpRestPubSubClient(properties, objectMapper);
+
+			List<PubSubClient.ReceivedPubSubMessage> pulled = client.pull("cosm-conversion-jobs-dlq-ingestion", 10);
+			assertEquals(4, pulled.size());
+
+			PubSubClient.ReceivedPubSubMessage valid = pulled.get(0);
+			assertEquals("ack-valid", valid.ackId());
+			assertEquals(false, valid.hasDecodeError());
+			assertEquals(validJson, valid.data());
+			assertEquals("11111111-1111-1111-1111-111111111111", valid.attributes().get("jobId"));
+			assertEquals("5", valid.attributes().get("CloudPubSubDeadLetterSourceDeliveryCount"));
+
+			PubSubClient.ReceivedPubSubMessage badBase64 = pulled.get(1);
+			assertEquals("ack-bad-b64", badBase64.ackId());
+			assertEquals(true, badBase64.hasDecodeError());
+			assertEquals(null, badBase64.data());
+			assertTrue(badBase64.decodeError().contains("Invalid Base64"));
+			assertEquals("22222222-2222-2222-2222-222222222222", badBase64.attributes().get("jobId"));
+
+			PubSubClient.ReceivedPubSubMessage badUtf8 = pulled.get(2);
+			assertEquals("ack-bad-utf8", badUtf8.ackId());
+			assertEquals(true, badUtf8.hasDecodeError());
+			assertEquals(null, badUtf8.data());
+			assertTrue(badUtf8.decodeError().contains("Invalid UTF-8"));
+			assertEquals("33333333-3333-3333-3333-333333333333", badUtf8.attributes().get("jobId"));
+
+			PubSubClient.ReceivedPubSubMessage empty = pulled.get(3);
+			assertEquals("ack-empty", empty.ackId());
+			assertEquals(false, empty.hasDecodeError());
+			assertEquals("", empty.data());
+			assertEquals("44444444-4444-4444-4444-444444444444", empty.attributes().get("jobId"));
 		}
 		finally {
 			server.stop(0);

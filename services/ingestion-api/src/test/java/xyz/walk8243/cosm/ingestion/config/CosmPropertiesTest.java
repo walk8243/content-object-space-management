@@ -57,4 +57,34 @@ class CosmPropertiesTest {
 				true, 3_600_000L, 168L, 0));
 	}
 
+	@Test
+	void validatesJobsDlqPollerBoundsAndDefaults() {
+		CosmProperties.JobsDlqPollerProperties defaults = CosmProperties.JobsDlqPollerProperties.defaults();
+		assertEquals(true, defaults.enabled());
+		assertEquals(2_000L, defaults.fixedDelayMs());
+		assertEquals(10, defaults.maxMessages());
+
+		CosmProperties.PubSubProperties pubsub = new CosmProperties.PubSubProperties(
+				"http://127.0.0.1:8085",
+				"cosm-conversion-jobs",
+				"cosm-conversion-results-ingestion",
+				" ",
+				new CosmProperties.ResultsPollerProperties(true, 1000L, 10),
+				null,
+				null,
+				null
+		);
+		assertEquals("cosm-conversion-jobs-dlq-ingestion", pubsub.conversionJobsDlqSubscription());
+		assertEquals(defaults, pubsub.jobsDlqPoller());
+
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.JobsDlqPollerProperties(
+				true, 0L, 10));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.JobsDlqPollerProperties(
+				true, -1L, 10));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.JobsDlqPollerProperties(
+				true, 2_000L, 0));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.JobsDlqPollerProperties(
+				true, 2_000L, -5));
+	}
+
 }
