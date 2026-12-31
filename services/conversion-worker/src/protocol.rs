@@ -7,6 +7,12 @@ pub const THUMBNAIL_CONTENT_TYPE: &str = "image/png";
 pub const THUMBNAIL_FORMAT_PNG: &str = "png";
 pub const DEFAULT_MAX_LONG_EDGE: u32 = 320;
 
+pub const META_COSM_JOB_ID: &str = "cosmJobId";
+pub const META_COSM_WIDTH: &str = "cosmWidth";
+pub const META_COSM_HEIGHT: &str = "cosmHeight";
+pub const META_COSM_OUTPUT_FILENAME: &str = "cosmOutputFilename";
+pub const META_COSM_TOTAL_SIZE_BYTES: &str = "cosmTotalSizeBytes";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversionParams {
@@ -72,6 +78,25 @@ pub struct ConversionResultMessage {
 }
 
 impl ConversionResultMessage {
+    pub fn processing(job: &ConversionJobMessage) -> Self {
+        Self {
+            job_id: job.job_id.clone(),
+            space_id: job.space_id.clone(),
+            object_id: job.object_id.clone(),
+            target_type: job.target_type.clone(),
+            status: "processing".to_owned(),
+            output_bucket: None,
+            output_object_key: None,
+            output_filename: None,
+            content_type: None,
+            size_bytes: None,
+            width: None,
+            height: None,
+            error_message: None,
+            completed_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        }
+    }
+
     pub fn ready(
         job: &ConversionJobMessage,
         output_object_key: String,
@@ -79,6 +104,26 @@ impl ConversionResultMessage {
         size_bytes: u64,
         width: u32,
         height: u32,
+    ) -> Self {
+        Self::ready_with_metadata(
+            job,
+            output_object_key,
+            output_filename,
+            Some(THUMBNAIL_CONTENT_TYPE.to_owned()),
+            Some(size_bytes),
+            Some(width),
+            Some(height),
+        )
+    }
+
+    pub fn ready_with_metadata(
+        job: &ConversionJobMessage,
+        output_object_key: String,
+        output_filename: String,
+        content_type: Option<String>,
+        size_bytes: Option<u64>,
+        width: Option<u32>,
+        height: Option<u32>,
     ) -> Self {
         Self {
             job_id: job.job_id.clone(),
@@ -89,10 +134,10 @@ impl ConversionResultMessage {
             output_bucket: Some(job.target_bucket.clone()),
             output_object_key: Some(output_object_key),
             output_filename: Some(output_filename),
-            content_type: Some(THUMBNAIL_CONTENT_TYPE.to_owned()),
-            size_bytes: Some(size_bytes),
-            width: Some(width),
-            height: Some(height),
+            content_type,
+            size_bytes,
+            width,
+            height,
             error_message: None,
             completed_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         }
