@@ -50,6 +50,55 @@ function resolveSafeJsonContentType(upstreamContentType: string | null): string 
   return "application/json; charset=utf-8";
 }
 
+function isJsonRequestContentType(contentType: string | null): boolean {
+  if (!contentType) {
+    return false;
+  }
+  const essence = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return essence === "application/json";
+}
+
+async function readBoundedRequestText(
+  request: Request,
+  maxBytes: number,
+): Promise<
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly reason: "too_large" | "read_error" }
+> {
+  if (!request.body) {
+    return { ok: true, text: "" };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, reason: "too_large" };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, reason: "read_error" };
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder("utf-8").decode(merged) };
+}
+
 export async function handleListSpaces(
   request: Request,
   deps?: SpacesRouteDependencies,
@@ -143,6 +192,14 @@ export async function handleCreateSpace(
   // Touch request.url outside try/catch so Next.js 16.5 cacheComponents prerender bails out cleanly.
   void request.url;
 
+  if (!isJsonRequestContentType(request.headers.get("content-type"))) {
+    return jsonError(
+      "unsupported_media_type",
+      "Content-Type must be application/json",
+      415,
+    );
+  }
+
   const declaredLength = request.headers.get("content-length");
   if (declaredLength) {
     const parsedLength = Number(declaredLength);
@@ -155,20 +212,18 @@ export async function handleCreateSpace(
     }
   }
 
-  let rawBody: string;
-  try {
-    rawBody = await request.text();
-  } catch {
+  const bodyRead = await readBoundedRequestText(request, MAX_CREATE_SPACE_BODY_BYTES);
+  if (!bodyRead.ok) {
+    if (bodyRead.reason === "too_large") {
+      return jsonError(
+        "payload_too_large",
+        `Request body exceeds maximum allowed size of ${MAX_CREATE_SPACE_BODY_BYTES} bytes`,
+        413,
+      );
+    }
     return jsonError("bad_request", "Failed to read request body", 400);
   }
-
-  if (Buffer.byteLength(rawBody, "utf8") > MAX_CREATE_SPACE_BODY_BYTES) {
-    return jsonError(
-      "payload_too_large",
-      `Request body exceeds maximum allowed size of ${MAX_CREATE_SPACE_BODY_BYTES} bytes`,
-      413,
-    );
-  }
+  const rawBody = bodyRead.text;
 
   let parsedPayload: unknown;
   try {

@@ -9,6 +9,7 @@ import {
   parseQuotaInputToBytes,
   parseUpstreamSpaceItem,
   suggestSpaceSlug,
+  validateCreateSpacePayload,
   type ApiErrorPayload,
   type CosmSpaceItem,
   type StorageQuotaUnit,
@@ -100,6 +101,15 @@ export function SpaceCreateForm({
       setFormError(quotaPreview.error);
       return;
     }
+    const payloadValidation = validateCreateSpacePayload({
+      slug: trimmedSlug,
+      name: trimmedName,
+      maxStorageBytes: quotaPreview.bytes,
+    });
+    if (!payloadValidation.data) {
+      setFormError(payloadValidation.error ?? "入力内容を確認してください。");
+      return;
+    }
 
     setFormError(null);
     setIsSubmitting(true);
@@ -112,11 +122,7 @@ export function SpaceCreateForm({
           "Content-Type": "application/json",
           Accept: "application/json",
         },
-        body: JSON.stringify({
-          slug: trimmedSlug,
-          name: trimmedName,
-          maxStorageBytes: quotaPreview.bytes,
-        }),
+        body: JSON.stringify(payloadValidation.data),
       });
 
       if (!response.ok) {

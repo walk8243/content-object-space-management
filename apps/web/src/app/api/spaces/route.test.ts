@@ -176,7 +176,7 @@ test("handleCreateSpace proxies valid POST to Ingestion API and returns 201 with
 
   const request = new Request("http://localhost:3000/api/spaces", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json; charset=utf-8" },
     body: JSON.stringify({ slug: "  studio  ", name: "  Studio Space  ", maxStorageBytes: 5_368_709_120 }),
   });
 
@@ -203,12 +203,32 @@ test("handleCreateSpace proxies valid POST to Ingestion API and returns 201 with
   assert.deepEqual(await response.json(), SAMPLE_SPACES[1]);
 });
 
-test("handleCreateSpace rejects oversized or invalid payloads without calling upstream", async () => {
+test("handleCreateSpace rejects non-JSON Content-Type, oversized bodies (including chunked streams), and invalid payloads without calling upstream", async () => {
   let called = false;
   const fetchImpl: typeof fetch = async () => {
     called = true;
     return Response.json(SAMPLE_SPACES[0], { status: 201 });
   };
+
+  for (const invalidContentType of [undefined, "text/plain", "application/x-www-form-urlencoded"]) {
+    const headers = new Headers();
+    if (invalidContentType) {
+      headers.set("Content-Type", invalidContentType);
+    }
+    const unsupported = await handleCreateSpace(
+      new Request("http://localhost:3000/api/spaces", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ slug: "ok", name: "Ok" }),
+      }),
+      { config: TEST_CONFIG, fetchImpl },
+    );
+    assert.equal(unsupported.status, 415);
+    assert.equal(unsupported.headers.get("cache-control"), "no-store");
+    assert.equal(unsupported.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(((await unsupported.json()) as { error: string }).error, "unsupported_media_type");
+    assert.equal(called, false);
+  }
 
   const oversized = await handleCreateSpace(
     new Request("http://localhost:3000/api/spaces", {
@@ -219,6 +239,31 @@ test("handleCreateSpace rejects oversized or invalid payloads without calling up
     { config: TEST_CONFIG, fetchImpl },
   );
   assert.equal(oversized.status, 413);
+  assert.equal(called, false);
+
+  let streamCancelled = false;
+  const oversizedStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(40_000));
+    },
+    cancel() {
+      streamCancelled = true;
+    },
+  });
+  const oversizedChunked = await handleCreateSpace(
+    new Request("http://localhost:3000/api/spaces", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: oversizedStream,
+      // @ts-expect-error Node.js fetch requires duplex: "half" for ReadableStream request bodies
+      duplex: "half",
+    }),
+    { config: TEST_CONFIG, fetchImpl },
+  );
+  assert.equal(oversizedChunked.status, 413);
+  assert.equal(oversizedChunked.headers.get("cache-control"), "no-store");
+  assert.equal(oversizedChunked.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(streamCancelled, true);
   assert.equal(called, false);
 
   for (const rawBody of [

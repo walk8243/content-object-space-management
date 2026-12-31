@@ -56,6 +56,8 @@ class SpaceServiceTest {
 				"{\"slug\":\"ok\",\"name\":true}",
 				"{\"slug\":\"ok\",\"name\":null}",
 				"{\"slug\":\"ok\",\"name\":\"Float\",\"maxStorageBytes\":12.5}",
+				"{\"slug\":\"ok\",\"name\":\"FloatZero\",\"maxStorageBytes\":1.0}",
+				"{\"slug\":\"ok\",\"name\":\"Scientific\",\"maxStorageBytes\":1e3}",
 				"{\"slug\":\"ok\",\"name\":\"String\",\"maxStorageBytes\":\"100\"}",
 				"{\"slug\":\"ok\",\"name\":\"Boolean\",\"maxStorageBytes\":true}",
 				"{\"slug\":\"ok\",\"name\":\"Overflow\",\"maxStorageBytes\":9223372036854775808}"
