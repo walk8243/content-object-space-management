@@ -19,6 +19,17 @@ PUBSUB_JOBS_RETRY_MAX_BACKOFF="${PUBSUB_JOBS_RETRY_MAX_BACKOFF:-300s}"
 PUBSUB_TOPIC_CONVERSION_RESULTS="${PUBSUB_TOPIC_CONVERSION_RESULTS:-cosm-conversion-results}"
 PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS="${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS:-cosm-conversion-results-ingestion}"
 
+PUBSUB_TOPIC_QUARANTINE_EVENTS="${PUBSUB_TOPIC_QUARANTINE_EVENTS:-cosm-quarantine-events}"
+PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS="${PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS:-cosm-quarantine-events-worker}"
+PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ="${PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ:-cosm-quarantine-events-dlq}"
+PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ="${PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ:-cosm-quarantine-events-dlq-ingestion}"
+PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS="${PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS:-60}"
+PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS="${PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS:-5}"
+PUBSUB_QUARANTINE_RETRY_MIN_BACKOFF="${PUBSUB_QUARANTINE_RETRY_MIN_BACKOFF:-10s}"
+PUBSUB_QUARANTINE_RETRY_MAX_BACKOFF="${PUBSUB_QUARANTINE_RETRY_MAX_BACKOFF:-300s}"
+PUBSUB_TOPIC_SCAN_RESULTS="${PUBSUB_TOPIC_SCAN_RESULTS:-cosm-scan-results}"
+PUBSUB_SUBSCRIPTION_SCAN_RESULTS="${PUBSUB_SUBSCRIPTION_SCAN_RESULTS:-cosm-scan-results-ingestion}"
+
 WAIT_TIMEOUT_SECONDS="${WAIT_TIMEOUT_SECONDS:-60}"
 
 RESP_FILE="$(mktemp /tmp/cosm-init-resp.XXXXXX)"
@@ -109,11 +120,14 @@ validate_int_range() {
   fi
 }
 
-jobs_subscription_matches_policy() {
-  dlq_topic_full="projects/${GCP_PROJECT_ID}/topics/${PUBSUB_TOPIC_CONVERSION_JOBS_DLQ}"
-  grep -Eq "\"ackDeadlineSeconds\"[[:space:]]*:[[:space:]]*${PUBSUB_JOBS_ACK_DEADLINE_SECONDS}([^0-9]|$)" "${RESP_FILE}" \
+worker_subscription_matches_policy() {
+  dlq_topic="$1"
+  ack_deadline_seconds="$2"
+  max_delivery_attempts="$3"
+  dlq_topic_full="projects/${GCP_PROJECT_ID}/topics/${dlq_topic}"
+  grep -Eq "\"ackDeadlineSeconds\"[[:space:]]*:[[:space:]]*${ack_deadline_seconds}([^0-9]|$)" "${RESP_FILE}" \
     && grep -Eq "\"deadLetterTopic\"[[:space:]]*:[[:space:]]*\"${dlq_topic_full}\"" "${RESP_FILE}" \
-    && grep -Eq "\"maxDeliveryAttempts\"[[:space:]]*:[[:space:]]*${PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS}([^0-9]|$)" "${RESP_FILE}"
+    && grep -Eq "\"maxDeliveryAttempts\"[[:space:]]*:[[:space:]]*${max_delivery_attempts}([^0-9]|$)" "${RESP_FILE}"
 }
 
 ensure_pubsub_subscription() {
@@ -129,13 +143,21 @@ ensure_pubsub_subscription() {
   check_idempotent_status "Cloud Pub/Sub subscription '${subscription}' (topic: '${topic}')" "${status}"
 }
 
-ensure_pubsub_jobs_worker_subscription() {
-  sub_name="projects/${GCP_PROJECT_ID}/subscriptions/${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}"
-  topic_full="projects/${GCP_PROJECT_ID}/topics/${PUBSUB_TOPIC_CONVERSION_JOBS}"
-  dlq_topic_full="projects/${GCP_PROJECT_ID}/topics/${PUBSUB_TOPIC_CONVERSION_JOBS_DLQ}"
+ensure_pubsub_worker_subscription_with_dlq() {
+  subscription="$1"
+  topic="$2"
+  dlq_topic="$3"
+  ack_deadline_seconds="$4"
+  max_delivery_attempts="$5"
+  retry_min_backoff="$6"
+  retry_max_backoff="$7"
+
+  sub_name="projects/${GCP_PROJECT_ID}/subscriptions/${subscription}"
+  topic_full="projects/${GCP_PROJECT_ID}/topics/${topic}"
+  dlq_topic_full="projects/${GCP_PROJECT_ID}/topics/${dlq_topic}"
   url="${PUBSUB_EMULATOR_URL}/v1/${sub_name}"
 
-  policy_fields="\"ackDeadlineSeconds\":${PUBSUB_JOBS_ACK_DEADLINE_SECONDS},\"deadLetterPolicy\":{\"deadLetterTopic\":\"${dlq_topic_full}\",\"maxDeliveryAttempts\":${PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS}},\"retryPolicy\":{\"minimumBackoff\":\"${PUBSUB_JOBS_RETRY_MIN_BACKOFF}\",\"maximumBackoff\":\"${PUBSUB_JOBS_RETRY_MAX_BACKOFF}\"}"
+  policy_fields="\"ackDeadlineSeconds\":${ack_deadline_seconds},\"deadLetterPolicy\":{\"deadLetterTopic\":\"${dlq_topic_full}\",\"maxDeliveryAttempts\":${max_delivery_attempts}},\"retryPolicy\":{\"minimumBackoff\":\"${retry_min_backoff}\",\"maximumBackoff\":\"${retry_max_backoff}\"}"
   create_body="{\"topic\":\"${topic_full}\",${policy_fields}}"
   patch_body="{\"subscription\":{\"name\":\"${sub_name}\",${policy_fields}},\"updateMask\":\"ackDeadlineSeconds,deadLetterPolicy,retryPolicy\"}"
 
@@ -148,10 +170,10 @@ ensure_pubsub_jobs_worker_subscription() {
 
   case "${status}" in
     200 | 201)
-      log "Created Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' (topic: '${PUBSUB_TOPIC_CONVERSION_JOBS}', ackDeadlineSeconds=${PUBSUB_JOBS_ACK_DEADLINE_SECONDS}, maxDeliveryAttempts=${PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS}, HTTP ${status})."
+      log "Created Cloud Pub/Sub subscription '${subscription}' (topic: '${topic}', ackDeadlineSeconds=${ack_deadline_seconds}, maxDeliveryAttempts=${max_delivery_attempts}, HTTP ${status})."
       ;;
     409)
-      log "Already exists: Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' (HTTP 409); syncing policy..."
+      log "Already exists: Cloud Pub/Sub subscription '${subscription}' (HTTP 409); syncing policy..."
       patch_status="$(
         curl -sS --connect-timeout 5 --max-time 15 -o "${RESP_FILE}" -w '%{http_code}' \
           -X PATCH "${url}" \
@@ -160,10 +182,10 @@ ensure_pubsub_jobs_worker_subscription() {
       )"
       case "${patch_status}" in
         200)
-          log "Synced Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' policy via PATCH (HTTP 200)."
+          log "Synced Cloud Pub/Sub subscription '${subscription}' policy via PATCH (HTTP 200)."
           ;;
         400 | 404 | 405 | 501)
-          log "PATCH returned HTTP ${patch_status} for '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}'; verifying existing policy via GET..."
+          log "PATCH returned HTTP ${patch_status} for '${subscription}'; verifying existing policy via GET..."
           get_status="$(
             curl -sS --connect-timeout 5 --max-time 15 -o "${RESP_FILE}" -w '%{http_code}' \
               "${url}"
@@ -172,12 +194,12 @@ ensure_pubsub_jobs_worker_subscription() {
             printf '[emulator-init] Response body:\n' >&2
             cat "${RESP_FILE}" >&2
             printf '\n' >&2
-            fail "Failed to GET existing Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' (HTTP ${get_status})."
+            fail "Failed to GET existing Cloud Pub/Sub subscription '${subscription}' (HTTP ${get_status})."
           fi
-          if jobs_subscription_matches_policy; then
-            log "Existing Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' policy already matches desired settings."
+          if worker_subscription_matches_policy "${dlq_topic}" "${ack_deadline_seconds}" "${max_delivery_attempts}"; then
+            log "Existing Cloud Pub/Sub subscription '${subscription}' policy already matches desired settings."
           else
-            log "Existing policy differs for '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}'; recreating subscription as emulator fallback..."
+            log "Existing policy differs for '${subscription}'; recreating subscription as emulator fallback..."
             del_status="$(
               curl -sS --connect-timeout 5 --max-time 15 -o "${RESP_FILE}" -w '%{http_code}' \
                 -X DELETE "${url}"
@@ -188,7 +210,7 @@ ensure_pubsub_jobs_worker_subscription() {
                 printf '[emulator-init] Response body:\n' >&2
                 cat "${RESP_FILE}" >&2
                 printf '\n' >&2
-                fail "Failed to DELETE Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' during fallback sync (HTTP ${del_status})."
+                fail "Failed to DELETE Cloud Pub/Sub subscription '${subscription}' during fallback sync (HTTP ${del_status})."
                 ;;
             esac
             recreate_status="$(
@@ -199,13 +221,13 @@ ensure_pubsub_jobs_worker_subscription() {
             )"
             case "${recreate_status}" in
               200 | 201)
-                log "Recreated Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' with desired policy (HTTP ${recreate_status})."
+                log "Recreated Cloud Pub/Sub subscription '${subscription}' with desired policy (HTTP ${recreate_status})."
                 ;;
               *)
                 printf '[emulator-init] Response body:\n' >&2
                 cat "${RESP_FILE}" >&2
                 printf '\n' >&2
-                fail "Failed to recreate Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' (HTTP ${recreate_status})."
+                fail "Failed to recreate Cloud Pub/Sub subscription '${subscription}' (HTTP ${recreate_status})."
                 ;;
             esac
           fi
@@ -214,7 +236,7 @@ ensure_pubsub_jobs_worker_subscription() {
           printf '[emulator-init] Response body:\n' >&2
           cat "${RESP_FILE}" >&2
           printf '\n' >&2
-          fail "Failed to PATCH Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' (HTTP ${patch_status})."
+          fail "Failed to PATCH Cloud Pub/Sub subscription '${subscription}' (HTTP ${patch_status})."
           ;;
       esac
       ;;
@@ -222,7 +244,7 @@ ensure_pubsub_jobs_worker_subscription() {
       printf '[emulator-init] Response body:\n' >&2
       cat "${RESP_FILE}" >&2
       printf '\n' >&2
-      fail "Failed to create Cloud Pub/Sub subscription '${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}' (HTTP ${status})."
+      fail "Failed to create Cloud Pub/Sub subscription '${subscription}' (HTTP ${status})."
       ;;
   esac
 }
@@ -230,6 +252,8 @@ ensure_pubsub_jobs_worker_subscription() {
 main() {
   validate_int_range "PUBSUB_JOBS_ACK_DEADLINE_SECONDS" "${PUBSUB_JOBS_ACK_DEADLINE_SECONDS}" 10 600
   validate_int_range "PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS" "${PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS}" 5 100
+  validate_int_range "PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS" "${PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS}" 10 600
+  validate_int_range "PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS" "${PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS}" 5 100
 
   wait_for_url "Cloud Storage emulator" "${GCS_EMULATOR_URL}/storage/v1/b"
   wait_for_url "Cloud Pub/Sub emulator" "${PUBSUB_EMULATOR_URL}/v1/projects/${GCP_PROJECT_ID}/topics"
@@ -237,15 +261,37 @@ main() {
   ensure_gcs_bucket "${GCS_BUCKET_QUARANTINE}"
   ensure_gcs_bucket "${GCS_BUCKET_VERIFIED}"
 
-  # Initialize DLQ topic and its subscription before the jobs worker subscription
+  # Initialize DLQ topic and its subscription before each worker subscription
   # so deadLetterPolicy never hits 404 or forwards messages to an unsubscribed topic.
   ensure_pubsub_topic "${PUBSUB_TOPIC_CONVERSION_JOBS}"
   ensure_pubsub_topic "${PUBSUB_TOPIC_CONVERSION_JOBS_DLQ}"
   ensure_pubsub_subscription "${PUBSUB_TOPIC_CONVERSION_JOBS_DLQ}" "${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ}"
-  ensure_pubsub_jobs_worker_subscription
+  ensure_pubsub_worker_subscription_with_dlq \
+    "${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS}" \
+    "${PUBSUB_TOPIC_CONVERSION_JOBS}" \
+    "${PUBSUB_TOPIC_CONVERSION_JOBS_DLQ}" \
+    "${PUBSUB_JOBS_ACK_DEADLINE_SECONDS}" \
+    "${PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS}" \
+    "${PUBSUB_JOBS_RETRY_MIN_BACKOFF}" \
+    "${PUBSUB_JOBS_RETRY_MAX_BACKOFF}"
 
   ensure_pubsub_topic "${PUBSUB_TOPIC_CONVERSION_RESULTS}"
   ensure_pubsub_subscription "${PUBSUB_TOPIC_CONVERSION_RESULTS}" "${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS}"
+
+  ensure_pubsub_topic "${PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ}"
+  ensure_pubsub_subscription "${PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ}" "${PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ}"
+  ensure_pubsub_topic "${PUBSUB_TOPIC_QUARANTINE_EVENTS}"
+  ensure_pubsub_worker_subscription_with_dlq \
+    "${PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS}" \
+    "${PUBSUB_TOPIC_QUARANTINE_EVENTS}" \
+    "${PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ}" \
+    "${PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS}" \
+    "${PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS}" \
+    "${PUBSUB_QUARANTINE_RETRY_MIN_BACKOFF}" \
+    "${PUBSUB_QUARANTINE_RETRY_MAX_BACKOFF}"
+
+  ensure_pubsub_topic "${PUBSUB_TOPIC_SCAN_RESULTS}"
+  ensure_pubsub_subscription "${PUBSUB_TOPIC_SCAN_RESULTS}" "${PUBSUB_SUBSCRIPTION_SCAN_RESULTS}"
 
   log "All emulator resources are initialized."
 }
