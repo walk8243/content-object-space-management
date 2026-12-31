@@ -11,9 +11,9 @@ use crate::magic::verify_declared_and_magic_content_type;
 use crate::protocol::{
     ERROR_CLAMD_SIZE_LIMIT_EXCEEDED, ERROR_CONTENT_TYPE_MISMATCH, ERROR_DELIVERY_ATTEMPTS_EXCEEDED,
     ERROR_FILE_SIZE_OUT_OF_RANGE, ERROR_QUARANTINE_MISSING_OR_DELETED,
-    ERROR_STORAGE_INVALID_REQUEST, ERROR_VERIFIED_METADATA_MISMATCH, EVENT_TYPE_OBJECT_FINALIZE,
-    GcsNotificationPayload, META_COSM_JOB_ID, META_COSM_SCAN_STATUS, ParsedOriginalObjectKey,
-    SCAN_STATUS_CLEAN, ScanResultMessage,
+    ERROR_VERIFIED_METADATA_MISMATCH, EVENT_TYPE_OBJECT_FINALIZE, GcsNotificationPayload,
+    META_COSM_JOB_ID, META_COSM_SCAN_STATUS, ParsedOriginalObjectKey, SCAN_STATUS_CLEAN,
+    ScanResultMessage,
 };
 use crate::pubsub::{PubSubClient, ReceivedPubSubMessage};
 use crate::storage::{StorageClient, StorageError, StoredObjectMetadata};
@@ -647,23 +647,12 @@ where
             .await
         {
             Ok(meta) => meta,
-            Err(StorageError::InvalidRequest(msg)) => {
-                return self
-                    .reject_permanent_and_delete(
-                        key,
-                        payload.content_type.clone(),
-                        payload.size,
-                        ERROR_STORAGE_INVALID_REQUEST,
-                        msg,
-                    )
-                    .await;
-            }
             Err(err) => {
                 tracing::error!(
                     job_id = %key.job_id,
                     object_key = %key.object_key,
                     error = %err,
-                    "transient storage error reading quarantine metadata"
+                    "storage error reading quarantine metadata; preserving quarantine for retry"
                 );
                 return ScanExecutionOutcome::TransientFailure {
                     reason: err.to_string(),
@@ -677,23 +666,12 @@ where
             .await
         {
             Ok(meta) => meta,
-            Err(StorageError::InvalidRequest(msg)) => {
-                return self
-                    .reject_permanent_and_delete(
-                        key,
-                        payload.content_type.clone(),
-                        payload.size,
-                        ERROR_STORAGE_INVALID_REQUEST,
-                        msg,
-                    )
-                    .await;
-            }
             Err(err) => {
                 tracing::error!(
                     job_id = %key.job_id,
                     object_key = %key.object_key,
                     error = %err,
-                    "transient storage error reading verified metadata"
+                    "storage error reading verified metadata; preserving quarantine for retry"
                 );
                 return ScanExecutionOutcome::TransientFailure {
                     reason: err.to_string(),
@@ -816,23 +794,12 @@ where
                     },
                 };
             }
-            Err(StorageError::InvalidRequest(msg)) => {
-                return self
-                    .reject_permanent_and_delete(
-                        key,
-                        declared_content_type,
-                        declared_size,
-                        ERROR_STORAGE_INVALID_REQUEST,
-                        msg,
-                    )
-                    .await;
-            }
             Err(err) => {
                 tracing::error!(
                     job_id = %key.job_id,
                     object_key = %key.object_key,
                     error = %err,
-                    "transient storage error opening quarantine stream"
+                    "storage error opening quarantine stream; preserving quarantine for retry"
                 );
                 return ScanExecutionOutcome::TransientFailure {
                     reason: err.to_string(),
@@ -846,25 +813,14 @@ where
             .await
         {
             Ok(outcome) => outcome,
-            Err(ClamdError::Transient(reason)) => {
+            Err(ClamdError::Transient(reason)) | Err(ClamdError::PermanentStream(reason)) => {
                 tracing::error!(
                     job_id = %key.job_id,
                     object_key = %key.object_key,
                     error = %reason,
-                    "transient clamd scan failure; keeping quarantine object for retry"
+                    "clamd or stream read failure; keeping quarantine object for retry"
                 );
                 return ScanExecutionOutcome::TransientFailure { reason };
-            }
-            Err(ClamdError::PermanentStream(reason)) => {
-                return self
-                    .reject_permanent_and_delete(
-                        key,
-                        declared_content_type,
-                        declared_size,
-                        ERROR_STORAGE_INVALID_REQUEST,
-                        reason,
-                    )
-                    .await;
             }
         };
 
@@ -988,17 +944,7 @@ where
                     )
                     .await
                 {
-                    if err.is_permanent() && !matches!(err, StorageError::NotFound(_)) {
-                        return self
-                            .reject_permanent_and_delete(
-                                key,
-                                Some(canonical_mime.to_owned()),
-                                Some(size_bytes),
-                                ERROR_STORAGE_INVALID_REQUEST,
-                                err.to_string(),
-                            )
-                            .await;
-                    }
+                    // Never delete a clean quarantine object on auth/IAM/API errors (ADR 0003 §3.4).
                     tracing::error!(
                         job_id = %key.job_id,
                         object_key = %key.object_key,
@@ -1372,6 +1318,7 @@ mod tests {
         delete_calls: Arc<Mutex<Vec<(String, String)>>>,
         rewrite_calls: Arc<Mutex<Vec<RewriteCall>>>,
         fail_metadata_transient: Arc<AtomicBool>,
+        fail_rewrite_invalid_request: Arc<AtomicBool>,
     }
 
     impl MockStorage {
@@ -1451,6 +1398,9 @@ mod tests {
             content_type: &str,
             custom_metadata: &BTreeMap<String, String>,
         ) -> Result<StoredObjectMetadata, StorageError> {
+            if self.fail_rewrite_invalid_request.load(Ordering::SeqCst) {
+                return Err(StorageError::InvalidRequest("403 Forbidden".to_owned()));
+            }
             self.rewrite_calls.lock().expect("lock").push((
                 src_bucket.to_owned(),
                 src_object_key.to_owned(),
@@ -2252,6 +2202,120 @@ mod tests {
                 .iter()
                 .any(|(id, secs)| id == "sd-1" && *secs == 0),
             "expected explicit Nack (ackDeadlineSeconds=0) after shutdown grace expired"
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_quarantine_on_rewrite_403_and_handles_poison_fallback_and_stops_heartbeat() {
+        let png = b"\x89PNG\r\n\x1a\nbody".to_vec();
+
+        // 1. Storage 403/InvalidRequest during rewrite MUST keep Quarantine intact and Nack.
+        let s = MockStorage::default();
+        s.fail_rewrite_invalid_request.store(true, Ordering::SeqCst);
+        s.put_obj(
+            QUARANTINE_BUCKET,
+            VALID_KEY,
+            Some("image/png"),
+            Some(png.len() as u64),
+            BTreeMap::new(),
+            png,
+        );
+        let p = MockPubSub::default();
+        let c = MockScanner::default();
+        let w = make_worker(s.clone(), p.clone(), c, fast_lease());
+        p.enqueue_event(
+            "iam-403",
+            Some(EVENT_TYPE_OBJECT_FINALIZE),
+            &event_json(QUARANTINE_BUCKET, VALID_KEY, "image/png", 12),
+        );
+        assert_eq!(w.poll_once().await.expect("poll"), 0);
+        assert!(s.exists(QUARANTINE_BUCKET, VALID_KEY));
+        assert!(!s.exists(VERIFIED_BUCKET, VALID_KEY));
+        assert!(p.take_published().is_empty());
+        assert_eq!(
+            p.deadline_updates.lock().expect("lock").as_slice(),
+            &[("iam-403".to_owned(), 0)]
+        );
+
+        // 2. Poison message: Nack at deliveryAttempt == 10, Ack with zero result publish at 11.
+        let p2 = MockPubSub::default();
+        let w2 = make_worker(
+            MockStorage::default(),
+            p2.clone(),
+            MockScanner::default(),
+            WorkerLeaseSettings {
+                max_delivery_attempts_fallback: 10,
+                nack_delay: Duration::ZERO,
+                ..WorkerLeaseSettings::default()
+            },
+        );
+        p2.queue
+            .lock()
+            .expect("lock")
+            .push_back(ReceivedPubSubMessage {
+                ack_id: "poison-10".to_owned(),
+                message_id: "m-p10".to_owned(),
+                delivery_attempt: Some(10),
+                attributes: HashMap::new(),
+                data: Err("invalid base64 payload".to_owned()),
+            });
+        assert_eq!(w2.poll_once().await.expect("poll"), 0);
+        assert!(p2.take_published().is_empty());
+        assert_eq!(
+            p2.deadline_updates.lock().expect("lock").as_slice(),
+            &[("poison-10".to_owned(), 0)]
+        );
+
+        p2.queue
+            .lock()
+            .expect("lock")
+            .push_back(ReceivedPubSubMessage {
+                ack_id: "poison-11".to_owned(),
+                message_id: "m-p11".to_owned(),
+                delivery_attempt: Some(11),
+                attributes: HashMap::new(),
+                data: Ok("{not-json".to_owned()),
+            });
+        assert_eq!(w2.poll_once().await.expect("poll"), 1);
+        assert!(p2.take_published().is_empty());
+        assert_eq!(
+            p2.acked.lock().expect("lock").as_slice(),
+            &["poison-11".to_owned()]
+        );
+
+        // 3. No lease extension heartbeat fires after Ack.
+        let s3 = MockStorage::default();
+        s3.put_obj(
+            QUARANTINE_BUCKET,
+            VALID_KEY,
+            Some("image/png"),
+            Some(12),
+            BTreeMap::new(),
+            b"\x89PNG\r\n\x1a\nbody".to_vec(),
+        );
+        let p3 = MockPubSub::default();
+        let w3 = make_worker(
+            s3,
+            p3.clone(),
+            MockScanner::default(),
+            WorkerLeaseSettings {
+                renew_interval: Duration::from_millis(20),
+                nack_delay: Duration::ZERO,
+                ..WorkerLeaseSettings::default()
+            },
+        );
+        p3.enqueue_event(
+            "hb-stop",
+            Some(EVENT_TYPE_OBJECT_FINALIZE),
+            &event_json(QUARANTINE_BUCKET, VALID_KEY, "image/png", 12),
+        );
+        assert_eq!(w3.poll_once().await.expect("poll"), 1);
+        let count_after_ack = p3.deadline_updates.lock().expect("lock").len();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            p3.deadline_updates.lock().expect("lock").len(),
+            count_after_ack,
+            "lease heartbeat must stop before Ack and not fire afterwards"
         );
     }
 }

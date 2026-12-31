@@ -204,9 +204,16 @@ impl GcsHttpStorageClient {
         };
         if status == StatusCode::NOT_FOUND {
             StorageError::NotFound(detail)
-        } else if status == StatusCode::REQUEST_TIMEOUT
-            || status == StatusCode::TOO_MANY_REQUESTS
-            || status.is_server_error()
+        } else if matches!(
+            status,
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::REQUEST_TIMEOUT
+                | StatusCode::CONFLICT
+                | StatusCode::GONE
+                | StatusCode::PRECONDITION_FAILED
+                | StatusCode::TOO_MANY_REQUESTS
+        ) || status.is_server_error()
         {
             StorageError::Transient(detail)
         } else {
@@ -726,6 +733,24 @@ mod tests {
             ),
             StorageError::Transient(_)
         ));
+        for transient_status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::CONFLICT,
+            StatusCode::GONE,
+            StatusCode::PRECONDITION_FAILED,
+        ] {
+            assert!(
+                matches!(
+                    GcsHttpStorageClient::classify_http_status(
+                        transient_status,
+                        "retryable".to_owned()
+                    ),
+                    StorageError::Transient(_)
+                ),
+                "expected {transient_status} to be classified as Transient"
+            );
+        }
 
         server.abort();
     }

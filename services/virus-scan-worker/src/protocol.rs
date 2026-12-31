@@ -20,7 +20,6 @@ pub const ERROR_CONTENT_TYPE_MISMATCH: &str = "content_type_mismatch";
 pub const ERROR_VERIFIED_METADATA_MISMATCH: &str = "verified_metadata_mismatch";
 pub const ERROR_QUARANTINE_MISSING_OR_DELETED: &str = "quarantine_object_missing_or_deleted";
 pub const ERROR_DELIVERY_ATTEMPTS_EXCEEDED: &str = "delivery_attempts_exceeded";
-pub const ERROR_STORAGE_INVALID_REQUEST: &str = "storage_invalid_request";
 
 /// Cloud Storage JSON API v1 encodes object `size` as a JSON string (e.g. `"12345"`),
 /// while some mocks may emit a JSON integer or `null`.
