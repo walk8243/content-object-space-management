@@ -2,6 +2,8 @@ package xyz.walk8243.cosm.ingestion.web;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
@@ -10,6 +12,7 @@ import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import xyz.walk8243.cosm.ingestion.domain.ApiErrorResponse;
 import xyz.walk8243.cosm.ingestion.exception.BadRequestException;
+import xyz.walk8243.cosm.ingestion.exception.ConflictException;
 import xyz.walk8243.cosm.ingestion.exception.PayloadTooLargeException;
 import xyz.walk8243.cosm.ingestion.exception.ResourceNotFoundException;
 import xyz.walk8243.cosm.ingestion.exception.StorageUploadException;
@@ -22,6 +25,25 @@ public class ApiExceptionHandler {
 	public ResponseEntity<ApiErrorResponse> handleBadRequest(BadRequestException ex) {
 		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
 				.body(ApiErrorResponse.of("bad_request", ex.getMessage()));
+	}
+
+	@ExceptionHandler(HttpMessageNotReadableException.class)
+	public ResponseEntity<ApiErrorResponse> handleMessageNotReadable(HttpMessageNotReadableException ex) {
+		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+				.body(ApiErrorResponse.of("bad_request", "Request body must be valid JSON"));
+	}
+
+	@ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+	public ResponseEntity<ApiErrorResponse> handleMediaTypeNotSupported(HttpMediaTypeNotSupportedException ex) {
+		String message = ex.getMessage() != null ? ex.getMessage() : "Unsupported Content-Type";
+		return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
+				.body(ApiErrorResponse.of("unsupported_media_type", message));
+	}
+
+	@ExceptionHandler(ConflictException.class)
+	public ResponseEntity<ApiErrorResponse> handleConflict(ConflictException ex) {
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+				.body(ApiErrorResponse.of("conflict", ex.getMessage()));
 	}
 
 	@ExceptionHandler({MissingServletRequestPartException.class, MultipartException.class})

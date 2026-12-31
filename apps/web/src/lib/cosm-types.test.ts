@@ -8,17 +8,26 @@ import {
   normalizeServiceUrl,
 } from "./config.ts";
 import {
+  MAX_SAFE_STORAGE_QUOTA_BYTES,
+  MAX_SPACE_NAME_LENGTH,
+  MAX_SPACE_SLUG_LENGTH,
   MAX_UPLOAD_SIZE_BYTES,
   buildDistributionMediaPath,
   buildSpaceSelectOptions,
   findSpaceById,
   formatBytes,
+  formatSpaceQuota,
   hasActiveConversions,
   isSpaceRegistered,
+  isValidSpaceSlug,
   isValidTypeName,
   isValidUuid,
+  parseQuotaInputToBytes,
   parseSpacesDirectoryResponse,
+  parseUpstreamSpaceItem,
   parseUpstreamSpacesList,
+  suggestSpaceSlug,
+  validateCreateSpacePayload,
   validateUploadFile,
   type CosmObjectItem,
   type CosmSpaceItem,
@@ -134,11 +143,16 @@ test("buildDistributionMediaPath encodes segments and optional cache key", () =>
   );
 });
 
-test("formatBytes formats byte sizes cleanly", () => {
+test("formatBytes formats byte sizes cleanly including GB and TB", () => {
   assert.equal(formatBytes(null), "-");
   assert.equal(formatBytes(512), "512 B");
   assert.equal(formatBytes(2048), "2.0 KB");
   assert.equal(formatBytes(5 * 1024 * 1024), "5.00 MB");
+  assert.equal(formatBytes(5 * 1024 * 1024 * 1024), "5.00 GB");
+  assert.equal(formatBytes(2 * 1024 * 1024 * 1024 * 1024), "2.00 TB");
+  assert.equal(formatSpaceQuota(null), "無制限");
+  assert.equal(formatSpaceQuota(undefined), "無制限");
+  assert.equal(formatSpaceQuota(1024 * 1024 * 512), "512.00 MB");
 });
 
 const SAMPLE_SPACES: readonly CosmSpaceItem[] = [
@@ -146,6 +160,7 @@ const SAMPLE_SPACES: readonly CosmSpaceItem[] = [
     id: DEFAULT_SPACE_ID,
     slug: "default",
     name: "Default Space",
+    maxStorageBytes: null,
     createdAt: "2026-12-29T10:00:00Z",
     updatedAt: "2026-12-29T10:00:00Z",
   },
@@ -153,13 +168,15 @@ const SAMPLE_SPACES: readonly CosmSpaceItem[] = [
     id: "00000000-0000-0000-0000-00000000000a",
     slug: "marketing",
     name: "Marketing Team",
+    maxStorageBytes: 5 * 1024 * 1024 * 1024,
     createdAt: "2026-12-29T11:00:00Z",
     updatedAt: "2026-12-29T11:00:00Z",
   },
 ];
 
-test("parseUpstreamSpacesList accepts empty and valid arrays and rejects malformed payloads", () => {
+test("parseUpstreamSpaceItem and parseUpstreamSpacesList handle maxStorageBytes and reject malformed payloads", () => {
   assert.deepEqual(parseUpstreamSpacesList([]), []);
+  // Missing maxStorageBytes is normalized to null for backwards compatibility.
   assert.deepEqual(
     parseUpstreamSpacesList([
       {
@@ -172,6 +189,16 @@ test("parseUpstreamSpacesList accepts empty and valid arrays and rejects malform
     ]),
     [SAMPLE_SPACES[0]],
   );
+  assert.deepEqual(parseUpstreamSpaceItem(SAMPLE_SPACES[1]), SAMPLE_SPACES[1]);
+  assert.equal(parseUpstreamSpaceItem([]), null);
+
+  for (const invalidQuota of [0, -1, 1.5, "1024", true, MAX_SAFE_STORAGE_QUOTA_BYTES + 1]) {
+    assert.equal(
+      parseUpstreamSpaceItem({ ...SAMPLE_SPACES[0], maxStorageBytes: invalidQuota }),
+      null,
+      `Expected null for invalid maxStorageBytes=${String(invalidQuota)}`,
+    );
+  }
 
   assert.equal(parseUpstreamSpacesList({ spaces: [] }), null);
   assert.equal(parseUpstreamSpacesList([null]), null);
@@ -330,4 +357,70 @@ test("findSpaceById, isSpaceRegistered, and buildSpaceSelectOptions handle regis
       },
     ],
   );
+});
+
+test("isValidSpaceSlug and suggestSpaceSlug validate and normalize slugs", () => {
+  assert.equal(isValidSpaceSlug("a"), true);
+  assert.equal(isValidSpaceSlug("marketing-assets-2026"), true);
+  assert.equal(isValidSpaceSlug("a".repeat(MAX_SPACE_SLUG_LENGTH)), true);
+
+  for (const invalid of ["", "UPPER", "under_score", "-lead", "trail-", "a--b", "a b", "日本語", "a".repeat(MAX_SPACE_SLUG_LENGTH + 1)]) {
+    assert.equal(isValidSpaceSlug(invalid), false, `Expected false for slug=${invalid}`);
+  }
+
+  assert.equal(suggestSpaceSlug("  Marketing Assets 2026!  "), "marketing-assets-2026");
+  assert.equal(suggestSpaceSlug("日本語テスト"), "");
+  const longSlug = suggestSpaceSlug(`${"abc-".repeat(20)}end`);
+  assert.ok(longSlug.length <= MAX_SPACE_SLUG_LENGTH);
+  assert.equal(longSlug.endsWith("-"), false);
+});
+
+test("parseQuotaInputToBytes converts MB and GB inputs and rejects invalid values", () => {
+  assert.deepEqual(parseQuotaInputToBytes("", "GB"), { bytes: null, error: null });
+  assert.deepEqual(parseQuotaInputToBytes("   ", "MB"), { bytes: null, error: null });
+  assert.deepEqual(parseQuotaInputToBytes("512", "MB"), { bytes: 512 * 1024 * 1024, error: null });
+  assert.deepEqual(parseQuotaInputToBytes("1.5", "GB"), { bytes: 1.5 * 1024 * 1024 * 1024, error: null });
+
+  for (const invalid of ["0", "-1", "abc", "1e5", "0.0000000001", "9999999999"]) {
+    const result = parseQuotaInputToBytes(invalid, "GB");
+    assert.equal(result.bytes, null, `Expected null bytes for input=${invalid}`);
+    assert.ok(result.error !== null && result.error.length > 0, `Expected error for input=${invalid}`);
+  }
+});
+
+test("validateCreateSpacePayload validates name, slug, and maxStorageBytes strictly", () => {
+  assert.deepEqual(
+    validateCreateSpacePayload({ slug: "  my-space  ", name: "  My Space  " }),
+    { data: { slug: "my-space", name: "My Space", maxStorageBytes: null }, error: null },
+  );
+  assert.deepEqual(
+    validateCreateSpacePayload({ slug: "video", name: "Video", maxStorageBytes: 1024 }),
+    { data: { slug: "video", name: "Video", maxStorageBytes: 1024 }, error: null },
+  );
+  assert.deepEqual(
+    validateCreateSpacePayload({ slug: "s", name: "N".repeat(MAX_SPACE_NAME_LENGTH), maxStorageBytes: MAX_SAFE_STORAGE_QUOTA_BYTES }),
+    { data: { slug: "s", name: "N".repeat(MAX_SPACE_NAME_LENGTH), maxStorageBytes: MAX_SAFE_STORAGE_QUOTA_BYTES }, error: null },
+  );
+
+  const invalidCases: unknown[] = [
+    null,
+    [],
+    { slug: 123, name: "Ok" },
+    { slug: "Bad_Slug", name: "Ok" },
+    { slug: "ok", name: 123 },
+    { slug: "ok", name: "   " },
+    { slug: "ok", name: "line\nbreak" },
+    { slug: "ok", name: "N".repeat(MAX_SPACE_NAME_LENGTH + 1) },
+    { slug: "ok", name: "Ok", maxStorageBytes: 0 },
+    { slug: "ok", name: "Ok", maxStorageBytes: -5 },
+    { slug: "ok", name: "Ok", maxStorageBytes: 12.5 },
+    { slug: "ok", name: "Ok", maxStorageBytes: "100" },
+    { slug: "ok", name: "Ok", maxStorageBytes: MAX_SAFE_STORAGE_QUOTA_BYTES + 1 },
+  ];
+
+  for (const payload of invalidCases) {
+    const result = validateCreateSpacePayload(payload);
+    assert.equal(result.data, null, `Expected invalid for payload=${JSON.stringify(payload)}`);
+    assert.ok(result.error !== null && result.error.length > 0);
+  }
 });

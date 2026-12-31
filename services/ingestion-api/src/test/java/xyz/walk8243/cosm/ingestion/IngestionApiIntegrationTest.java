@@ -125,6 +125,9 @@ class IngestionApiIntegrationTest {
 	void resetFakes() {
 		jdbcClient.sql("DELETE FROM outbox_events").update();
 		jdbcClient.sql("DELETE FROM objects").update();
+		jdbcClient.sql("DELETE FROM spaces WHERE id <> :defaultId")
+				.param("defaultId", DEFAULT_SPACE_ID)
+				.update();
 		STORED_OBJECTS.clear();
 		PUBLISHED_JOBS.clear();
 		RESULT_QUEUE.clear();
@@ -148,6 +151,102 @@ class IngestionApiIntegrationTest {
 			assertTrue(spaces.size() >= 1);
 			assertEquals(DEFAULT_SPACE_ID.toString(), spaces.get(0).path("id").asString());
 			assertEquals("default", spaces.get(0).path("slug").asString());
+			assertTrue(spaces.get(0).path("maxStorageBytes").isNull());
+		}
+	}
+
+	@Test
+	void createsSpacesWithQuotaHandlesErrorsAndIsolatesUploadedObjects() throws Exception {
+		// 1. Create unlimited Space (maxStorageBytes omitted)
+		HttpResponse<String> unlimitedRes = postJson(
+				"/api/v1/spaces",
+				"{\"slug\":\"marketing-assets\",\"name\":\"Marketing Assets\"}");
+		assertEquals(201, unlimitedRes.statusCode(), unlimitedRes::body);
+		JsonNode unlimitedSpace = JSON.readTree(unlimitedRes.body());
+		UUID unlimitedSpaceId = UUID.fromString(unlimitedSpace.path("id").asString());
+		assertEquals("/api/v1/spaces/" + unlimitedSpaceId,
+				unlimitedRes.headers().firstValue("Location").orElse(""));
+		assertEquals("marketing-assets", unlimitedSpace.path("slug").asString());
+		assertEquals("Marketing Assets", unlimitedSpace.path("name").asString());
+		assertTrue(unlimitedSpace.path("maxStorageBytes").isNull());
+
+		// 2. Create Space with explicit storage quota
+		long quotaBytes = 5_368_709_120L;
+		HttpResponse<String> quotaRes = postJson(
+				"/api/v1/spaces",
+				"{\"slug\":\"video-studio\",\"name\":\"Video Studio\",\"maxStorageBytes\":" + quotaBytes + "}");
+		assertEquals(201, quotaRes.statusCode(), quotaRes::body);
+		JsonNode quotaSpace = JSON.readTree(quotaRes.body());
+		UUID quotaSpaceId = UUID.fromString(quotaSpace.path("id").asString());
+		assertEquals("/api/v1/spaces/" + quotaSpaceId,
+				quotaRes.headers().firstValue("Location").orElse(""));
+		assertEquals(quotaBytes, quotaSpace.path("maxStorageBytes").asLong());
+
+		// Verify GET /api/v1/spaces includes default + both newly created spaces
+		JsonNode spaces = getJson("/api/v1/spaces");
+		assertEquals(3, spaces.size());
+		assertEquals(DEFAULT_SPACE_ID.toString(), spaces.get(0).path("id").asString());
+		assertEquals("marketing-assets", spaces.get(1).path("slug").asString());
+		assertTrue(spaces.get(1).path("maxStorageBytes").isNull());
+		assertEquals("video-studio", spaces.get(2).path("slug").asString());
+		assertEquals(quotaBytes, spaces.get(2).path("maxStorageBytes").asLong());
+
+		// Verify uploading an image to the newly created Space works and stays isolated from default Space
+		JsonNode createdObj = uploadMultipart(quotaSpaceId, "studio.png", "image/png", MINIMAL_PNG, 201);
+		assertEquals(quotaSpaceId.toString(), createdObj.path("spaceId").asString());
+		assertEquals(1, getJson("/api/v1/spaces/" + quotaSpaceId + "/objects").size());
+		assertEquals(0, getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects").size());
+
+		// 3. Duplicate slug -> 409 Conflict
+		HttpResponse<String> duplicateRes = postJson(
+				"/api/v1/spaces",
+				"{\"slug\":\"video-studio\",\"name\":\"Duplicate Studio\"}");
+		assertEquals(409, duplicateRes.statusCode(), duplicateRes::body);
+		assertEquals("conflict", JSON.readTree(duplicateRes.body()).path("error").asString());
+
+		// 4. Invalid inputs / malformed JSON / empty body -> 400 Bad Request
+		List<String> invalidBodies = List.of(
+				"{\"slug\":\"Bad_Slug\",\"name\":\"Invalid\"}",
+				"{\"slug\":\"invalid-name\",\"name\":\"   \"}",
+				"{\"slug\":\"bad-quota\",\"name\":\"Bad Quota\",\"maxStorageBytes\":0}",
+				"{\"slug\":\"float-quota\",\"name\":\"Float Quota\",\"maxStorageBytes\":12.5}",
+				"{invalid-json",
+				""
+		);
+		for (String body : invalidBodies) {
+			HttpResponse<String> badRes = postJson("/api/v1/spaces", body);
+			assertEquals(400, badRes.statusCode(), () -> "Expected 400 for body=" + body + ", got: " + badRes.body());
+			assertEquals("bad_request", JSON.readTree(badRes.body()).path("error").asString());
+		}
+
+		// 5. Unsupported Content-Type -> 415 Unsupported Media Type
+		try (HttpClient client = HttpClient.newHttpClient()) {
+			HttpResponse<String> unsupportedRes = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces"))
+							.header("Content-Type", "text/plain")
+							.POST(HttpRequest.BodyPublishers.ofString("slug=test"))
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(415, unsupportedRes.statusCode(), unsupportedRes::body);
+			assertEquals("unsupported_media_type", JSON.readTree(unsupportedRes.body()).path("error").asString());
+
+			// 6. CORS preflight for POST /api/v1/spaces
+			HttpResponse<String> preflight = client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces"))
+							.method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+							.header("Origin", "http://localhost:3000")
+							.header("Access-Control-Request-Method", "POST")
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+			assertEquals(200, preflight.statusCode());
+			assertEquals("http://localhost:3000",
+					preflight.headers().firstValue("Access-Control-Allow-Origin").orElse(""));
+			assertTrue(preflight.headers().firstValue("Access-Control-Allow-Methods")
+					.orElse("").contains("POST"));
 		}
 	}
 
@@ -479,6 +578,19 @@ class IngestionApiIntegrationTest {
 		assertEquals("failed", corruptThumb.path("status").asString());
 		assertTrue(corruptThumb.path("errorMessage").asString().contains("5 delivery attempts"));
 		assertTrue(corruptThumb.path("errorMessage").asString().contains("attributes.jobId"));
+	}
+
+	private HttpResponse<String> postJson(String path, String rawJson) throws Exception {
+		try (HttpClient client = HttpClient.newHttpClient()) {
+			return client.send(
+					HttpRequest.newBuilder()
+							.uri(URI.create("http://localhost:" + port + path))
+							.header("Content-Type", "application/json")
+							.POST(HttpRequest.BodyPublishers.ofString(rawJson))
+							.build(),
+					HttpResponse.BodyHandlers.ofString()
+			);
+		}
 	}
 
 	private JsonNode getJson(String path) throws Exception {

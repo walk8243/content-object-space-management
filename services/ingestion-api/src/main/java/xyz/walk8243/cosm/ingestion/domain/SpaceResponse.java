@@ -7,12 +7,20 @@ public record SpaceResponse(
 		UUID id,
 		String slug,
 		String name,
+		Long maxStorageBytes,
 		Instant createdAt,
 		Instant updatedAt
 ) {
 
 	public static SpaceResponse from(Space space) {
-		return new SpaceResponse(space.id(), space.slug(), space.name(), space.createdAt(), space.updatedAt());
+		return new SpaceResponse(
+				space.id(),
+				space.slug(),
+				space.name(),
+				space.maxStorageBytes(),
+				space.createdAt(),
+				space.updatedAt()
+		);
 	}
 
 }
