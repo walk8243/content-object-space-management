@@ -14,10 +14,12 @@ Docker Compose v2 を用いて、COSM のローカル開発に必要な GCP マ�
 | `postgres` | Cloud SQL (PostgreSQL) | `postgres:17-alpine` | `5432` | `cosm_postgres_data` |
 | `gcs-emulator` | Cloud Storage (GCS) | `fsouza/fake-gcs-server:1.52.2` | `4443` | `cosm_gcs_data` |
 | `pubsub-emulator` | Cloud Pub/Sub | `gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.2-emulators` | `8085` | なし（メモリ保持） |
+| `clamav` | ClamAV (`clamd` 実機ウイルススキャン) | `clamav/clamav:1.5.5` | `3310` | なし（定義 DB 事前同梱・空ボリューム非マウント） |
 | `emulator-init` | 初期リソース作成（単発） | `curlimages/curl:8.12.1` | — | — |
 
 > [!TIP]
 > `pubsub-emulator` は仕様上インメモリで動作します。コンテナを再作成した場合は `emulator-init` が再度実行される（または手動再実行する）ことで Topic / Subscription をべき等に再作成できます。
+> `clamav` は定義 DB 同梱の固定バージョンタグ（非 `*_base`）を `CLAMAV_NO_FRESHCLAMD=true` で起動するため、`/var/lib/clamav` への空ボリュームマウントを行わず、共有 IP での `freshclam` CDN レート制限（HTTP 429）を回避します。`StreamMaxLength` は `CLAMD_STREAM_MAX_LENGTH`（デフォルト `25M`）で設定され、MVP 入稿上限（`10 MiB`）と整合しています。
 
 ### アプリケーションサービス（`--profile app` 指定時）
 
@@ -32,9 +34,11 @@ Docker Compose v2 を用いて、COSM のローカル開発に必要な GCP マ�
 
 `emulator-init`（[scripts/init-emulators.sh](./scripts/init-emulators.sh)）は起動時に以下をべき等（HTTP `200`/`201`/`409` を正常扱い）に自動作成します。
 
-### Cloud Storage (GCS) バケット
-- `cosm-quarantine-local` — Quarantine（隔離用）バケット
-- `cosm-verified-local` — Verified（本番検証済み）バケット
+### Cloud Storage (GCS) バケットと通知・CORS 設定
+- `cosm-quarantine-local` — Quarantine（隔離用）バケット（`OBJECT_FINALIZE` イベント通知を `cosm-quarantine-events` へ発火）
+- `cosm-verified-local` — Verified（本番検証済み）バケット（無限ループ防止のためイベント通知対象外）
+- `-public-host localhost:${GCS_PORT:-4443}`: ブラウザ直接 `PUT`（XML API パス形式）のルーティング用。`ingestion-api` 側にも `GCS_PUBLIC_BASE_URL`（デフォルト `http://localhost:${GCS_PORT:-4443}`）を同期して渡します。
+- `-cors-headers Content-Type,X-Goog-Content-Length-Range,X-Goog-Meta-Cosm-Object-Id,X-Goog-Meta-Cosm-Job-Id`: ブラウザ直接 `PUT` のプリフライトを許可します。
 
 ### Cloud Pub/Sub Topic / Subscription
 | 用途 | Topic | Pull Subscription | 主な設定 |
@@ -42,8 +46,11 @@ Docker Compose v2 を用いて、COSM のローカル開発に必要な GCP マ�
 | 変換ジョブ要求（Ingestion API → Conversion Worker） | `cosm-conversion-jobs` | `cosm-conversion-jobs-worker` | `ackDeadlineSeconds=60`, `deadLetterPolicy`（`cosm-conversion-jobs-dlq`, `maxDeliveryAttempts=5`）, `retryPolicy`（`10s`〜`300s`） |
 | 変換ジョブ Dead Letter（上限超過・Poison 退避） | `cosm-conversion-jobs-dlq` | `cosm-conversion-jobs-dlq-ingestion` | Ingestion API が購読して未終端ジョブを自動 `failed` 反映 |
 | 変換結果通知（Conversion Worker → Ingestion API） | `cosm-conversion-results` | `cosm-conversion-results-ingestion` | デフォルト設定 |
+| Quarantine `OBJECT_FINALIZE` 通知（GCS → Virus Scan Worker） | `cosm-quarantine-events` | `cosm-quarantine-events-worker` | `ackDeadlineSeconds=60`, `deadLetterPolicy`（`cosm-quarantine-events-dlq`, `maxDeliveryAttempts=5`）, `retryPolicy`（`10s`〜`300s`） |
+| スキャンイベント Dead Letter（上限超過・Poison 退避） | `cosm-quarantine-events-dlq` | `cosm-quarantine-events-dlq-ingestion` | Ingestion API が購読して未終端オブジェクトを自動 `rejected` / `failed` 反映 |
+| スキャン結果通知（Virus Scan Worker → Ingestion API） | `cosm-scan-results` | `cosm-scan-results-ingestion` | デフォルト設定 |
 
-`init-emulators.sh` は `deadLetterPolicy` 参照先の未存在（`404`）および未購読 DLQ への転送消失を防ぐため、`cosm-conversion-jobs` Topic → `cosm-conversion-jobs-dlq` Topic → `cosm-conversion-jobs-dlq-ingestion` Subscription → `cosm-conversion-jobs-worker` Subscription の順で初期化します。既存サブスクリプションが既に存在し `PUT` が `HTTP 409` を返した場合は、REST v1 `PATCH`（`UpdateSubscriptionRequest` + `updateMask`）でポリシーを冪等に同期します（エミュレータ側で `PATCH` が非対応ステータスを返した場合は `GET` 差分確認のうえ不一致時のみ再作成フォールバックを実行）。
+`init-emulators.sh` は `deadLetterPolicy` 参照先の未存在（`404`）および未購読 DLQ への転送消失を防ぐため、変換系（`cosm-conversion-jobs` → `cosm-conversion-jobs-dlq` → `cosm-conversion-jobs-dlq-ingestion` → `cosm-conversion-jobs-worker`）およびスキャン系（`cosm-quarantine-events-dlq` → `cosm-quarantine-events-dlq-ingestion` → `cosm-quarantine-events` → `cosm-quarantine-events-worker`）の順で初期化します。既存サブスクリプションが既に存在し `PUT` が `HTTP 409` を返した場合は、REST v1 `PATCH`（`UpdateSubscriptionRequest` + `updateMask`）でポリシーを冪等に同期します（エミュレータ側で `PATCH` が非対応ステータスを返した場合は `GET` 差分確認のうえ不一致時のみ再作成フォールバックを実行）。
 
 ## 前提条件
 
@@ -160,17 +167,20 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/smoke-test.ps1
 | `SMOKE_POSTGRES_PORT` | `15432` | テスト用 PostgreSQL ホスト公開ポート |
 | `SMOKE_GCS_PORT` | `14443` | テスト用 Cloud Storage エミュレータ公開ポート |
 | `SMOKE_PUBSUB_PORT` | `18085` | テスト用 Cloud Pub/Sub エミュレータ公開ポート |
-| `SMOKE_WAIT_TIMEOUT_SECONDS` | `90` | 起動・ヘルスチェック待機タイムアウト（秒） |
+| `SMOKE_CLAMD_PORT` | `13310` | テスト用 ClamAV (`clamd`) ホスト公開ポート |
+| `SMOKE_WAIT_TIMEOUT_SECONDS` | `180` | 起動・ヘルスチェック待機タイムアウト（秒） |
 
 ### 主な検証項目
 
 1. `docker compose config -q` による Compose 定義構文チェック
-2. コンテナ起動・`postgres` / `pubsub-emulator` の `healthy` 到達・`emulator-init` の正常終了（exit `0`）
+2. コンテナ起動・`postgres` / `pubsub-emulator` / `clamav` の `healthy` 到達・`emulator-init` の正常終了（exit `0`）
 3. `emulator-init` 再実行による初期化べき等性（HTTP `409` 許容・exit `0`）
 4. PostgreSQL クエリ疎通（`SELECT 1` の結果が `1`）
-5. Cloud Storage エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 2 バケット存在確認、アップロード（POST）→ ダウンロード内容一致（GET）→ 削除（DELETE）→ 削除後 HTTP `404` 確認
-6. Cloud Pub/Sub エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 3 Topic / 3 Subscription 存在確認、`cosm-conversion-jobs-worker` の `ackDeadlineSeconds=60` / `deadLetterPolicy` 設定確認および `409 Conflict` 時の冪等ポリシー同期確認、全 3 系統（`cosm-conversion-jobs` / `cosm-conversion-jobs-dlq` / `cosm-conversion-results`）の Publish → Pull 内容一致 → Acknowledge → 再 Pull 空キュー確認
-7. ホスト公開ポート到達性（PostgreSQL ポートバインド、Cloud Storage / Cloud Pub/Sub HTTP エンドポイント疎通）
+5. Cloud Storage エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 2 バケット存在確認、アップロード（POST）→ ダウンロード内容一致（GET）→ 削除（DELETE）→ 削除後 HTTP `404` 確認、および署名付き直接 `PUT` 用 CORS プリフライト確認
+6. ClamAV (`clamd`) 疎通: TCP `3310` への `PING` -> `PONG` 応答確認
+7. Cloud Pub/Sub エミュレータ（共通スクリプト [scripts/smoke-checks.sh](./scripts/smoke-checks.sh)）: 初期 6 Topic / 6 Subscription 存在確認、`cosm-conversion-jobs-worker` および `cosm-quarantine-events-worker` の `ackDeadlineSeconds=60` / `deadLetterPolicy` 設定確認および `409 Conflict` 時の冪等ポリシー同期確認、全 6 系統の Publish → Pull 内容一致 → Acknowledge → 再 Pull 空キュー確認
+8. Quarantine 限定 `OBJECT_FINALIZE` 通知検証: Quarantine バケットへの XML API `PUT` で `cosm-quarantine-events` に `OBJECT_FINALIZE` が配信されること、`DELETE` および Verified バケットへの `PUT` では通知が発火しないこと
+9. ホスト公開ポート到達性（PostgreSQL ポートバインド、Cloud Storage / Cloud Pub/Sub HTTP エンドポイント、`clamd` 公開ポート疎通）
 
 ## 最小 E2E 自動スモークテスト（`--profile app`）
 
@@ -203,7 +213,7 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/e2e-smoke-test.ps1
 | 環境変数 | デフォルト値 | 用途 |
 | :--- | :--- | :--- |
 | `E2E_COMPOSE_PROJECT_NAME` | `cosm-local-e2e-<pid>` | 隔離 E2E 用 Compose プロジェクト名 |
-| `E2E_POSTGRES_PORT` / `E2E_GCS_PORT` / `E2E_PUBSUB_PORT` | `25432` / `24443` / `28085` | インフラ公開ポート |
+| `E2E_POSTGRES_PORT` / `E2E_GCS_PORT` / `E2E_PUBSUB_PORT` / `E2E_CLAMD_PORT` | `25432` / `24443` / `28085` / `23310` | インフラ公開ポート |
 | `E2E_INGESTION_API_PORT` / `E2E_CONVERSION_WORKER_PORT` / `E2E_DISTRIBUTION_SERVICE_PORT` / `E2E_WEB_PORT` | `28080` / `28081` / `28082` / `23000` | 各アプリ公開ポート |
 | `E2E_WAIT_TIMEOUT_SECONDS` | `180` | 起動・ヘルスチェック待機タイムアウト（秒） |
 | `E2E_NO_BUILD` | `0` | `1` 指定時は `up -d --no-build` を実行し、終了時の `--rmi local` を省略 |
@@ -273,6 +283,25 @@ curl -fsS -X POST \
   -H "Content-Type: application/json" \
   -d '{"ackIds":["<ACK_ID>"]}' \
   "http://localhost:8085/v1/projects/cosm-local/subscriptions/cosm-conversion-jobs-worker:acknowledge"
+```
+
+### 4. ClamAV (`clamd`) と Quarantine `OBJECT_FINALIZE` 通知
+
+```bash
+# clamd 疎通確認（PONG が返ること）
+printf 'PING\n' | nc -w 5 localhost 3310
+
+# Quarantine バケットへの XML API PUT（OBJECT_FINALIZE が発火）
+curl -fsS -X PUT \
+  -H "Content-Type: image/png" \
+  --data "quarantine test" \
+  "http://localhost:4443/cosm-quarantine-local/smoke/manual.png"
+
+# Quarantine イベントの Pull
+curl -fsS -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"maxMessages":1,"returnImmediately":true}' \
+  "http://localhost:8085/v1/projects/cosm-local/subscriptions/cosm-quarantine-events-worker:pull"
 ```
 
 ## アプリケーション接続先リファレンス（#7 向け）
