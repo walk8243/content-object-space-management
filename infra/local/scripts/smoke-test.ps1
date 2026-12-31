@@ -8,28 +8,42 @@ $ProjectName = if ($env:SMOKE_COMPOSE_PROJECT_NAME) { $env:SMOKE_COMPOSE_PROJECT
 $PostgresPort = if ($env:SMOKE_POSTGRES_PORT) { $env:SMOKE_POSTGRES_PORT } else { '15432' }
 $GcsPort = if ($env:SMOKE_GCS_PORT) { $env:SMOKE_GCS_PORT } else { '14443' }
 $PubSubPort = if ($env:SMOKE_PUBSUB_PORT) { $env:SMOKE_PUBSUB_PORT } else { '18085' }
-$WaitTimeoutSeconds = if ($env:SMOKE_WAIT_TIMEOUT_SECONDS) { [int]$env:SMOKE_WAIT_TIMEOUT_SECONDS } else { 90 }
+$ClamdPort = if ($env:SMOKE_CLAMD_PORT) { $env:SMOKE_CLAMD_PORT } else { '13310' }
+$WaitTimeoutSeconds = if ($env:SMOKE_WAIT_TIMEOUT_SECONDS) { [int]$env:SMOKE_WAIT_TIMEOUT_SECONDS } else { 180 }
 
 # Pin canonical defaults so local infra/local/.env customizations cannot affect smoke assertions.
 $SmokeEnv = [ordered]@{
-    POSTGRES_PORT                        = $PostgresPort
-    GCS_PORT                             = $GcsPort
-    PUBSUB_PORT                          = $PubSubPort
-    INIT_WAIT_TIMEOUT_SECONDS            = "$WaitTimeoutSeconds"
-    POSTGRES_DB                          = 'cosm'
-    POSTGRES_USER                        = 'cosm'
-    POSTGRES_PASSWORD                    = 'cosm_local_dev'
-    GCP_PROJECT_ID                       = 'cosm-local'
-    GCS_BUCKET_QUARANTINE                = 'cosm-quarantine-local'
-    GCS_BUCKET_VERIFIED                  = 'cosm-verified-local'
-    PUBSUB_TOPIC_CONVERSION_JOBS         = 'cosm-conversion-jobs'
-    PUBSUB_SUBSCRIPTION_CONVERSION_JOBS  = 'cosm-conversion-jobs-worker'
-    PUBSUB_TOPIC_CONVERSION_JOBS_DLQ     = 'cosm-conversion-jobs-dlq'
-    PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ = 'cosm-conversion-jobs-dlq-ingestion'
-    PUBSUB_JOBS_ACK_DEADLINE_SECONDS     = '60'
-    PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS    = '5'
-    PUBSUB_TOPIC_CONVERSION_RESULTS      = 'cosm-conversion-results'
-    PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS = 'cosm-conversion-results-ingestion'
+    POSTGRES_PORT                            = $PostgresPort
+    GCS_PORT                                 = $GcsPort
+    PUBSUB_PORT                              = $PubSubPort
+    CLAMD_PORT                               = $ClamdPort
+    INIT_WAIT_TIMEOUT_SECONDS                = "$WaitTimeoutSeconds"
+    POSTGRES_DB                              = 'cosm'
+    POSTGRES_USER                            = 'cosm'
+    POSTGRES_PASSWORD                        = 'cosm_local_dev'
+    GCP_PROJECT_ID                           = 'cosm-local'
+    GCS_PUBLIC_BASE_URL                      = "http://localhost:$GcsPort"
+    GCS_PUBLIC_HOST                          = "localhost:$GcsPort"
+    GCS_BUCKET_QUARANTINE                    = 'cosm-quarantine-local'
+    GCS_BUCKET_VERIFIED                      = 'cosm-verified-local'
+    CLAMAV_NO_FRESHCLAMD                     = 'true'
+    CLAMD_STREAM_MAX_LENGTH                  = '25M'
+    PUBSUB_TOPIC_CONVERSION_JOBS             = 'cosm-conversion-jobs'
+    PUBSUB_SUBSCRIPTION_CONVERSION_JOBS      = 'cosm-conversion-jobs-worker'
+    PUBSUB_TOPIC_CONVERSION_JOBS_DLQ         = 'cosm-conversion-jobs-dlq'
+    PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ  = 'cosm-conversion-jobs-dlq-ingestion'
+    PUBSUB_JOBS_ACK_DEADLINE_SECONDS         = '60'
+    PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS        = '5'
+    PUBSUB_TOPIC_CONVERSION_RESULTS          = 'cosm-conversion-results'
+    PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS   = 'cosm-conversion-results-ingestion'
+    PUBSUB_TOPIC_QUARANTINE_EVENTS           = 'cosm-quarantine-events'
+    PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS    = 'cosm-quarantine-events-worker'
+    PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ       = 'cosm-quarantine-events-dlq'
+    PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ = 'cosm-quarantine-events-dlq-ingestion'
+    PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS   = '60'
+    PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS  = '5'
+    PUBSUB_TOPIC_SCAN_RESULTS                = 'cosm-scan-results'
+    PUBSUB_SUBSCRIPTION_SCAN_RESULTS         = 'cosm-scan-results-ingestion'
 }
 
 $SavedEnv = @{}
@@ -153,7 +167,7 @@ try {
         [System.Environment]::SetEnvironmentVariable($key, $SmokeEnv[$key], 'Process')
     }
 
-    Write-Log "Project: $ProjectName (ports: postgres=$PostgresPort, gcs=$GcsPort, pubsub=$PubSubPort)"
+    Write-Log "Project: $ProjectName (ports: postgres=$PostgresPort, gcs=$GcsPort, pubsub=$PubSubPort, clamd=$ClamdPort)"
 
     Write-Log '1/7 Checking Docker Compose configuration...'
     [void](Invoke-Compose -Arguments @('config', '-q') -MergeStderr)
@@ -164,6 +178,7 @@ try {
 
     Wait-ForHealthy -Service 'postgres'
     Wait-ForHealthy -Service 'pubsub-emulator'
+    Wait-ForHealthy -Service 'clamav'
     Wait-ForInitExit
 
     Write-Log '3/7 Checking emulator-init idempotency...'
@@ -210,6 +225,34 @@ try {
     $pubsubUrl = "http://localhost:$PubSubPort/v1/projects/$($SmokeEnv['GCP_PROJECT_ID'])/topics"
     [void](Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri $pubsubUrl)
     Write-Log "Host-published Pub/Sub endpoint reachable on localhost:$PubSubPort."
+
+    $clamdPortRes = Invoke-Compose -Arguments @('port', 'clamav', '3310')
+    $clamdPortOut = $clamdPortRes.Output.Trim()
+    if (-not $clamdPortOut) {
+        throw 'ClamAV port 3310 is not published.'
+    }
+    if (-not $clamdPortOut.EndsWith(":$ClamdPort")) {
+        throw "ClamAV published port mismatch: expected suffix ':$ClamdPort', got '$clamdPortOut'."
+    }
+    Write-Log "ClamAV port bound to $clamdPortOut."
+
+    $tcpClient = New-Object System.Net.Sockets.TcpClient
+    try {
+        $tcpClient.ReceiveTimeout = 5000
+        $tcpClient.SendTimeout = 5000
+        $tcpClient.Connect('127.0.0.1', [int]$ClamdPort)
+        $stream = $tcpClient.GetStream()
+        $pingBytes = [System.Text.Encoding]::ASCII.GetBytes("PING`n")
+        $stream.Write($pingBytes, 0, $pingBytes.Length)
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::ASCII)
+        $pong = $reader.ReadLine()
+        if ($pong -ne 'PONG') {
+            throw "Host-published ClamAV endpoint PING failed: expected 'PONG', got '$pong'."
+        }
+        Write-Log "Host-published ClamAV endpoint responded PONG on localhost:$ClamdPort."
+    } finally {
+        $tcpClient.Dispose()
+    }
 
     $TestPassed = $true
     Write-Log '7/7 All smoke tests passed.'

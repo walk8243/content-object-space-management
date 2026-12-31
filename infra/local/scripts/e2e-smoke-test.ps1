@@ -8,6 +8,7 @@ $ProjectName = if ($env:E2E_COMPOSE_PROJECT_NAME) { $env:E2E_COMPOSE_PROJECT_NAM
 $PostgresPort = if ($env:E2E_POSTGRES_PORT) { $env:E2E_POSTGRES_PORT } else { '25432' }
 $GcsPort = if ($env:E2E_GCS_PORT) { $env:E2E_GCS_PORT } else { '24443' }
 $PubSubPort = if ($env:E2E_PUBSUB_PORT) { $env:E2E_PUBSUB_PORT } else { '28085' }
+$ClamdPort = if ($env:E2E_CLAMD_PORT) { $env:E2E_CLAMD_PORT } else { '23310' }
 $IngestionApiPort = if ($env:E2E_INGESTION_API_PORT) { $env:E2E_INGESTION_API_PORT } else { '28080' }
 $ConversionWorkerPort = if ($env:E2E_CONVERSION_WORKER_PORT) { $env:E2E_CONVERSION_WORKER_PORT } else { '28081' }
 $DistributionServicePort = if ($env:E2E_DISTRIBUTION_SERVICE_PORT) { $env:E2E_DISTRIBUTION_SERVICE_PORT } else { '28082' }
@@ -24,6 +25,7 @@ $E2eEnv = [ordered]@{
     POSTGRES_PORT                         = $PostgresPort
     GCS_PORT                              = $GcsPort
     PUBSUB_PORT                           = $PubSubPort
+    CLAMD_PORT                            = $ClamdPort
     INGESTION_API_PORT                    = $IngestionApiPort
     CONVERSION_WORKER_PORT                = $ConversionWorkerPort
     DISTRIBUTION_SERVICE_PORT             = $DistributionServicePort
@@ -33,8 +35,12 @@ $E2eEnv = [ordered]@{
     POSTGRES_USER                         = 'cosm'
     POSTGRES_PASSWORD                     = 'cosm_local_dev'
     GCP_PROJECT_ID                        = 'cosm-local'
+    GCS_PUBLIC_BASE_URL                   = "http://localhost:$GcsPort"
+    GCS_PUBLIC_HOST                       = "localhost:$GcsPort"
     GCS_BUCKET_QUARANTINE                 = 'cosm-quarantine-local'
     GCS_BUCKET_VERIFIED                   = 'cosm-verified-local'
+    CLAMAV_NO_FRESHCLAMD                  = 'true'
+    CLAMD_STREAM_MAX_LENGTH               = '25M'
     PUBSUB_TOPIC_CONVERSION_JOBS          = 'cosm-conversion-jobs'
     PUBSUB_SUBSCRIPTION_CONVERSION_JOBS   = 'cosm-conversion-jobs-worker'
     PUBSUB_TOPIC_CONVERSION_JOBS_DLQ      = 'cosm-conversion-jobs-dlq'
@@ -43,6 +49,14 @@ $E2eEnv = [ordered]@{
     PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS     = '5'
     PUBSUB_TOPIC_CONVERSION_RESULTS       = 'cosm-conversion-results'
     PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS = 'cosm-conversion-results-ingestion'
+    PUBSUB_TOPIC_QUARANTINE_EVENTS        = 'cosm-quarantine-events'
+    PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS = 'cosm-quarantine-events-worker'
+    PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ    = 'cosm-quarantine-events-dlq'
+    PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ = 'cosm-quarantine-events-dlq-ingestion'
+    PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS = '60'
+    PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS = '5'
+    PUBSUB_TOPIC_SCAN_RESULTS             = 'cosm-scan-results'
+    PUBSUB_SUBSCRIPTION_SCAN_RESULTS      = 'cosm-scan-results-ingestion'
     COSM_DEFAULT_SPACE_ID                 = $DefaultSpaceId
 }
 
@@ -199,7 +213,7 @@ try {
         [System.Environment]::SetEnvironmentVariable($key, $E2eEnv[$key], 'Process')
     }
 
-    Write-Log "Project: $ProjectName (pg=$PostgresPort, gcs=$GcsPort, pubsub=$PubSubPort, ing=$IngestionApiPort, worker=$ConversionWorkerPort, dist=$DistributionServicePort, web=$WebPort)"
+    Write-Log "Project: $ProjectName (pg=$PostgresPort, gcs=$GcsPort, pubsub=$PubSubPort, clamd=$ClamdPort, ing=$IngestionApiPort, worker=$ConversionWorkerPort, dist=$DistributionServicePort, web=$WebPort)"
 
     Write-Log '1/9 Checking Docker Compose configuration (--profile app)...'
     [void](Invoke-Compose -Arguments @('config', '-q') -MergeStderr)

@@ -8,7 +8,8 @@ PROJECT_NAME="${SMOKE_COMPOSE_PROJECT_NAME:-cosm-local-smoke-$$}"
 export POSTGRES_PORT="${SMOKE_POSTGRES_PORT:-15432}"
 export GCS_PORT="${SMOKE_GCS_PORT:-14443}"
 export PUBSUB_PORT="${SMOKE_PUBSUB_PORT:-18085}"
-SMOKE_WAIT_TIMEOUT_SECONDS="${SMOKE_WAIT_TIMEOUT_SECONDS:-90}"
+export CLAMD_PORT="${SMOKE_CLAMD_PORT:-13310}"
+SMOKE_WAIT_TIMEOUT_SECONDS="${SMOKE_WAIT_TIMEOUT_SECONDS:-180}"
 export INIT_WAIT_TIMEOUT_SECONDS="${SMOKE_WAIT_TIMEOUT_SECONDS}"
 
 # Pin canonical defaults so local infra/local/.env customizations cannot affect smoke assertions.
@@ -16,8 +17,12 @@ export POSTGRES_DB="cosm"
 export POSTGRES_USER="cosm"
 export POSTGRES_PASSWORD="cosm_local_dev"
 export GCP_PROJECT_ID="cosm-local"
+export GCS_PUBLIC_BASE_URL="http://localhost:${GCS_PORT}"
+export GCS_PUBLIC_HOST="localhost:${GCS_PORT}"
 export GCS_BUCKET_QUARANTINE="cosm-quarantine-local"
 export GCS_BUCKET_VERIFIED="cosm-verified-local"
+export CLAMAV_NO_FRESHCLAMD="true"
+export CLAMD_STREAM_MAX_LENGTH="25M"
 export PUBSUB_TOPIC_CONVERSION_JOBS="cosm-conversion-jobs"
 export PUBSUB_SUBSCRIPTION_CONVERSION_JOBS="cosm-conversion-jobs-worker"
 export PUBSUB_TOPIC_CONVERSION_JOBS_DLQ="cosm-conversion-jobs-dlq"
@@ -26,6 +31,14 @@ export PUBSUB_JOBS_ACK_DEADLINE_SECONDS="60"
 export PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS="5"
 export PUBSUB_TOPIC_CONVERSION_RESULTS="cosm-conversion-results"
 export PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS="cosm-conversion-results-ingestion"
+export PUBSUB_TOPIC_QUARANTINE_EVENTS="cosm-quarantine-events"
+export PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS="cosm-quarantine-events-worker"
+export PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ="cosm-quarantine-events-dlq"
+export PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ="cosm-quarantine-events-dlq-ingestion"
+export PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS="60"
+export PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS="5"
+export PUBSUB_TOPIC_SCAN_RESULTS="cosm-scan-results"
+export PUBSUB_SUBSCRIPTION_SCAN_RESULTS="cosm-scan-results-ingestion"
 
 STACK_STARTED=0
 TEST_PASSED=0
@@ -135,7 +148,7 @@ main() {
     fail "SMOKE_COMPOSE_PROJECT_NAME must not be 'cosm-local' to protect the local dev stack."
   fi
 
-  log "Project: ${PROJECT_NAME} (ports: postgres=${POSTGRES_PORT}, gcs=${GCS_PORT}, pubsub=${PUBSUB_PORT})"
+  log "Project: ${PROJECT_NAME} (ports: postgres=${POSTGRES_PORT}, gcs=${GCS_PORT}, pubsub=${PUBSUB_PORT}, clamd=${CLAMD_PORT})"
 
   log "1/7 Checking Docker Compose configuration..."
   dc config -q
@@ -146,6 +159,7 @@ main() {
 
   wait_for_healthy postgres
   wait_for_healthy pubsub-emulator
+  wait_for_healthy clamav
   wait_for_init_exit
 
   log "3/7 Checking emulator-init idempotency..."
@@ -187,6 +201,33 @@ main() {
 
   curl -fsS --connect-timeout 5 --max-time 10 -o /dev/null "http://localhost:${PUBSUB_PORT}/v1/projects/${GCP_PROJECT_ID}/topics"
   log "Host-published Pub/Sub endpoint reachable on localhost:${PUBSUB_PORT}."
+
+  clamd_port="$(dc port clamav 3310 | tr -d '\r\n')"
+  if [ -z "${clamd_port}" ]; then
+    fail "ClamAV port 3310 is not published."
+  fi
+  case "${clamd_port}" in
+    *":${CLAMD_PORT}")
+      log "ClamAV port bound to ${clamd_port}."
+      ;;
+    *)
+      fail "ClamAV published port mismatch: expected suffix ':${CLAMD_PORT}', got '${clamd_port}'."
+      ;;
+  esac
+
+  clamd_exec_pong="$(dc exec -T clamav sh -c 'printf "PING\n" | nc -w 5 127.0.0.1 3310' | tr -d '\r\n')"
+  if [ "${clamd_exec_pong}" != "PONG" ]; then
+    fail "ClamAV container clamd PING check failed: expected 'PONG', got '${clamd_exec_pong}'."
+  fi
+  log "ClamAV clamd inside container responded PONG."
+
+  if command -v nc >/dev/null 2>&1; then
+    clamd_host_pong="$(printf 'PING\n' | nc -w 5 127.0.0.1 "${CLAMD_PORT}" | tr -d '\r\n')"
+    if [ "${clamd_host_pong}" != "PONG" ]; then
+      fail "Host-published ClamAV port ${CLAMD_PORT} PING failed: expected 'PONG', got '${clamd_host_pong}'."
+    fi
+    log "Host-published ClamAV endpoint responded PONG on localhost:${CLAMD_PORT}."
+  fi
 
   TEST_PASSED=1
   log "7/7 All smoke tests passed."
