@@ -12,7 +12,8 @@ Spring Boot 4.2.1 / Java 25 (LTS) / Gradle（Kotlin DSL + Wrapper）で構築し
 
 | メソッド | パス | 説明 |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/spaces` | Space 一覧取得（初期シード `00000000-0000-0000-0000-000000000001` を含む） |
+| `GET` | `/api/v1/spaces` | Space 一覧取得（初期シード `00000000-0000-0000-0000-000000000001` および `maxStorageBytes` を含む） |
+| `POST` | `/api/v1/spaces` | Space 新規作成（`slug`, `name`, 任意の `maxStorageBytes`［`null` または未指定は無制限、最大 `9007199254740991` バイト］）。成功時は `201 Created`（`Location: /api/v1/spaces/{id}`）、不正入力・不正 JSON は `400 Bad Request`、`slug` 重複時は `409 Conflict`、非対応 Content-Type は `415 Unsupported Media Type` |
 | `POST` | `/api/v1/spaces/{spaceId}/objects` | 画像マルチパートアップロード（`file` フィールド、JPEG/PNG/WebP、上限 10MB）。Verified バケットの不変 ID パス `{space_id}/{object_id}/original/{job_id}/{filename}` へ保存し、単一 DB トランザクションで `objects` / `object_types`（`original=ready`, `thumbnail_png=pending`）および `outbox_events`（`status=pending`）を記録して `201 Created` を返却。変換ジョブはバックグラウンドの Outbox リレーが Cloud Pub/Sub（`cosm-conversion-jobs`）へ非同期 Publish します（DB トランザクション失敗時は Cloud Storage の元画像をベストエフォートで補償削除） |
 | `GET` | `/api/v1/spaces/{spaceId}/objects` | Space 内の Object 一覧（紐づく `types` 配列込み、`created_at DESC`） |
 | `GET` | `/api/v1/spaces/{spaceId}/objects/{objectId}` | Object 詳細（紐づく `types` 配列込み） |
@@ -93,7 +94,7 @@ docker stop cosm-ingestion-api-test
 
 ## 設定メモ
 
-- DB スキーマは Flyway（`src/main/resources/db/migration/V1__init_cosm_schema.sql`, `V2__create_outbox_events.sql`）で起動時に自動適用されます。
+- DB スキーマは Flyway（`src/main/resources/db/migration/V1__init_cosm_schema.sql`, `V2__create_outbox_events.sql`, `V3__add_space_max_storage_bytes.sql`）で起動時に自動適用されます。
 - Actuator の Web 公開は `health` のみに限定し、GKE プローブ向けに `management.endpoint.health.probes.enabled: true` を有効化しています。
 - Cloud Storage へのアップロードは、`fake-gcs-server` のリダイレクトホスト不整合を避けるため JSON API v1 Simple Media Upload（`uploadType=media`）を使用します。
 - 実行可能 JAR を一意に出力するため、`plain.jar` の生成は無効化（`tasks.named<Jar>("jar") { enabled = false }`）しています。
