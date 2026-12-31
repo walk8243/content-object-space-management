@@ -208,6 +208,47 @@ services:
       retries: 10
       start_period: 5s
 
+  virus-scan-worker:
+    profiles: ["app"]
+    build:
+      context: ../../services/virus-scan-worker
+    restart: unless-stopped
+    depends_on:
+      gcs-emulator:
+        condition: service_started
+      pubsub-emulator:
+        condition: service_healthy
+      clamav:
+        condition: service_healthy
+      emulator-init:
+        condition: service_completed_successfully
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8083"
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-cosm-local}
+      STORAGE_EMULATOR_HOST: http://gcs-emulator:4443
+      GCS_BUCKET_QUARANTINE: ${GCS_BUCKET_QUARANTINE:-cosm-quarantine-local}
+      GCS_BUCKET_VERIFIED: ${GCS_BUCKET_VERIFIED:-cosm-verified-local}
+      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS: ${PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS:-cosm-quarantine-events-worker}
+      PUBSUB_TOPIC_SCAN_RESULTS: ${PUBSUB_TOPIC_SCAN_RESULTS:-cosm-scan-results}
+      CLAMD_HOST: clamav
+      CLAMD_PORT: "3310"
+    ports:
+      - "${VIRUS_SCAN_WORKER_PORT:-8083}:8083"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /health HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"service\":\"virus-scan-worker\"' <&3",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   distribution-service:
     profiles: ["app"]
     build:

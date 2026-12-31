@@ -12,6 +12,7 @@ export CLAMD_PORT="${E2E_CLAMD_PORT:-23310}"
 export INGESTION_API_PORT="${E2E_INGESTION_API_PORT:-28080}"
 export CONVERSION_WORKER_PORT="${E2E_CONVERSION_WORKER_PORT:-28081}"
 export DISTRIBUTION_SERVICE_PORT="${E2E_DISTRIBUTION_SERVICE_PORT:-28082}"
+export VIRUS_SCAN_WORKER_PORT="${E2E_VIRUS_SCAN_WORKER_PORT:-28083}"
 export WEB_PORT="${E2E_WEB_PORT:-23000}"
 E2E_WAIT_TIMEOUT_SECONDS="${E2E_WAIT_TIMEOUT_SECONDS:-180}"
 E2E_NO_BUILD="${E2E_NO_BUILD:-0}"
@@ -229,7 +230,7 @@ main() {
     fail "E2E_COMPOSE_PROJECT_NAME must not be 'cosm-local' to protect the local dev stack."
   fi
 
-  log "Project: ${PROJECT_NAME} (pg=${POSTGRES_PORT}, gcs=${GCS_PORT}, pubsub=${PUBSUB_PORT}, clamd=${CLAMD_PORT}, ing=${INGESTION_API_PORT}, worker=${CONVERSION_WORKER_PORT}, dist=${DISTRIBUTION_SERVICE_PORT}, web=${WEB_PORT})"
+  log "Project: ${PROJECT_NAME} (pg=${POSTGRES_PORT}, gcs=${GCS_PORT}, pubsub=${PUBSUB_PORT}, clamd=${CLAMD_PORT}, ing=${INGESTION_API_PORT}, worker=${CONVERSION_WORKER_PORT}, dist=${DISTRIBUTION_SERVICE_PORT}, scan=${VIRUS_SCAN_WORKER_PORT}, web=${WEB_PORT})"
 
   log "1/9 Checking Docker Compose configuration (--profile app)..."
   dc config -q
@@ -245,15 +246,18 @@ main() {
   log "3/9 Waiting for all infra and app services to become healthy..."
   wait_for_healthy postgres
   wait_for_healthy pubsub-emulator
+  wait_for_healthy clamav
   wait_for_init_exit
   wait_for_healthy ingestion-api
   wait_for_healthy conversion-worker
+  wait_for_healthy virus-scan-worker
   wait_for_healthy distribution-service
   wait_for_healthy web
 
   log "4/9 Checking host-published health endpoints and Web UI root page..."
   curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${INGESTION_API_PORT}/actuator/health" | grep -Fq '"status":"UP"' || fail "Ingestion API health check did not return UP."
   curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${CONVERSION_WORKER_PORT}/health" | grep -Fq '"service":"conversion-worker"' || fail "Conversion Worker health check mismatch."
+  curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${VIRUS_SCAN_WORKER_PORT}/health" | grep -Fq '"service":"virus-scan-worker"' || fail "Virus Scan Worker health check mismatch."
   curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${DISTRIBUTION_SERVICE_PORT}/health" | grep -Fq '"service":"distribution-service"' || fail "Distribution Service health check mismatch."
   curl -fsS --connect-timeout 5 --max-time 10 "http://localhost:${WEB_PORT}/api/health" | grep -Fq '"service":"web"' || fail "Web UI health check mismatch."
 

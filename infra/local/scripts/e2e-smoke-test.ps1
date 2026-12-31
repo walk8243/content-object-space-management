@@ -12,6 +12,7 @@ $ClamdPort = if ($env:E2E_CLAMD_PORT) { $env:E2E_CLAMD_PORT } else { '23310' }
 $IngestionApiPort = if ($env:E2E_INGESTION_API_PORT) { $env:E2E_INGESTION_API_PORT } else { '28080' }
 $ConversionWorkerPort = if ($env:E2E_CONVERSION_WORKER_PORT) { $env:E2E_CONVERSION_WORKER_PORT } else { '28081' }
 $DistributionServicePort = if ($env:E2E_DISTRIBUTION_SERVICE_PORT) { $env:E2E_DISTRIBUTION_SERVICE_PORT } else { '28082' }
+$VirusScanWorkerPort = if ($env:E2E_VIRUS_SCAN_WORKER_PORT) { $env:E2E_VIRUS_SCAN_WORKER_PORT } else { '28083' }
 $WebPort = if ($env:E2E_WEB_PORT) { $env:E2E_WEB_PORT } else { '23000' }
 $WaitTimeoutSeconds = if ($env:E2E_WAIT_TIMEOUT_SECONDS) { [int]$env:E2E_WAIT_TIMEOUT_SECONDS } else { 180 }
 $NoBuild = ($env:E2E_NO_BUILD -eq '1')
@@ -29,6 +30,7 @@ $E2eEnv = [ordered]@{
     INGESTION_API_PORT                    = $IngestionApiPort
     CONVERSION_WORKER_PORT                = $ConversionWorkerPort
     DISTRIBUTION_SERVICE_PORT             = $DistributionServicePort
+    VIRUS_SCAN_WORKER_PORT                = $VirusScanWorkerPort
     WEB_PORT                              = $WebPort
     INIT_WAIT_TIMEOUT_SECONDS             = "$WaitTimeoutSeconds"
     POSTGRES_DB                           = 'cosm'
@@ -213,7 +215,7 @@ try {
         [System.Environment]::SetEnvironmentVariable($key, $E2eEnv[$key], 'Process')
     }
 
-    Write-Log "Project: $ProjectName (pg=$PostgresPort, gcs=$GcsPort, pubsub=$PubSubPort, clamd=$ClamdPort, ing=$IngestionApiPort, worker=$ConversionWorkerPort, dist=$DistributionServicePort, web=$WebPort)"
+    Write-Log "Project: $ProjectName (pg=$PostgresPort, gcs=$GcsPort, pubsub=$PubSubPort, clamd=$ClamdPort, ing=$IngestionApiPort, worker=$ConversionWorkerPort, dist=$DistributionServicePort, scan=$VirusScanWorkerPort, web=$WebPort)"
 
     Write-Log '1/9 Checking Docker Compose configuration (--profile app)...'
     [void](Invoke-Compose -Arguments @('config', '-q') -MergeStderr)
@@ -226,9 +228,11 @@ try {
     Write-Log '3/9 Waiting for all infra and app services to become healthy...'
     Wait-ForHealthy -Service 'postgres'
     Wait-ForHealthy -Service 'pubsub-emulator'
+    Wait-ForHealthy -Service 'clamav'
     Wait-ForInitExit
     Wait-ForHealthy -Service 'ingestion-api'
     Wait-ForHealthy -Service 'conversion-worker'
+    Wait-ForHealthy -Service 'virus-scan-worker'
     Wait-ForHealthy -Service 'distribution-service'
     Wait-ForHealthy -Service 'web'
 
@@ -237,6 +241,8 @@ try {
     if ($ingHealth -notmatch '"status"\s*:\s*"UP"') { throw "Ingestion API health check did not return UP: $ingHealth" }
     $workerHealth = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${ConversionWorkerPort}/health"
     if ($workerHealth -notmatch '"service"\s*:\s*"conversion-worker"') { throw "Conversion Worker health mismatch: $workerHealth" }
+    $scanHealth = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${VirusScanWorkerPort}/health"
+    if ($scanHealth -notmatch '"service"\s*:\s*"virus-scan-worker"') { throw "Virus Scan Worker health mismatch: $scanHealth" }
     $distHealth = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${DistributionServicePort}/health"
     if ($distHealth -notmatch '"service"\s*:\s*"distribution-service"') { throw "Distribution Service health mismatch: $distHealth" }
     $webHealth = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${WebPort}/api/health"
