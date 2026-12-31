@@ -28,6 +28,7 @@ jobs:
       web: ${{ github.event_name != 'pull_request' || steps.filter.outputs.web == 'true' }}
       ingestion_api: ${{ github.event_name != 'pull_request' || steps.filter.outputs.ingestion_api == 'true' }}
       conversion_worker: ${{ github.event_name != 'pull_request' || steps.filter.outputs.conversion_worker == 'true' }}
+      virus_scan_worker: ${{ github.event_name != 'pull_request' || steps.filter.outputs.virus_scan_worker == 'true' }}
       distribution_service: ${{ github.event_name != 'pull_request' || steps.filter.outputs.distribution_service == 'true' }}
       infra_local: ${{ github.event_name != 'pull_request' || steps.filter.outputs.infra_local == 'true' }}
       e2e_smoke: ${{ github.event_name != 'pull_request' || steps.filter.outputs.e2e_smoke == 'true' }}
@@ -50,6 +51,10 @@ jobs:
               - 'services/conversion-worker/**'
               - '.github/workflows/ci.yml'
               - '.github/actions/docker-verify/**'
+            virus_scan_worker:
+              - 'services/virus-scan-worker/**'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/docker-verify/**'
             distribution_service:
               - 'services/distribution-service/**'
               - '.github/workflows/ci.yml'
@@ -61,6 +66,7 @@ jobs:
               - 'apps/web/**'
               - 'services/ingestion-api/**'
               - 'services/conversion-worker/**'
+              - 'services/virus-scan-worker/**'
               - 'services/distribution-service/**'
               - 'infra/local/**'
               - '.github/workflows/ci.yml'
@@ -210,6 +216,47 @@ jobs:
           health-path: /health
           expected-body: '"service":"conversion-worker"'
 
+  virus-scan-worker:
+    name: Virus Scan Worker (Rust)
+    needs: changes
+    if: needs.changes.outputs.virus_scan_worker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: services/virus-scan-worker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust 1.93 toolchain
+        uses: dtolnay/rust-toolchain@1.93
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/virus-scan-worker
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build and verify Docker image
+        uses: ./.github/actions/docker-verify
+        with:
+          service: virus-scan-worker
+          context: services/virus-scan-worker
+          port: "8083"
+          health-path: /health
+          expected-body: '"service":"virus-scan-worker"'
+
   distribution-service:
     name: Distribution Service (Bun / TypeScript)
     needs: changes
@@ -266,12 +313,13 @@ jobs:
         run: sh infra/local/scripts/smoke-test.sh
 
   e2e-smoke:
-    name: Local E2E Smoke Test (4 Services + Infra)
+    name: Local E2E Smoke Test (5 Services + Infra)
     needs:
       - changes
       - web
       - ingestion-api
       - conversion-worker
+      - virus-scan-worker
       - distribution-service
       - infra-local
     if: >-
@@ -281,6 +329,7 @@ jobs:
       (needs.web.result == 'success' || needs.web.result == 'skipped') &&
       (needs.ingestion-api.result == 'success' || needs.ingestion-api.result == 'skipped') &&
       (needs.conversion-worker.result == 'success' || needs.conversion-worker.result == 'skipped') &&
+      (needs.virus-scan-worker.result == 'success' || needs.virus-scan-worker.result == 'skipped') &&
       (needs.distribution-service.result == 'success' || needs.distribution-service.result == 'skipped') &&
       (needs.infra-local.result == 'success' || needs.infra-local.result == 'skipped')
     runs-on: ubuntu-latest
@@ -319,6 +368,14 @@ jobs:
           tags: cosm-local-e2e-ci-conversion-worker:latest
           cache-from: type=gha,scope=conversion-worker
 
+      - name: Load Virus Scan Worker image from Buildx cache
+        uses: docker/build-push-action@v7
+        with:
+          context: services/virus-scan-worker
+          load: true
+          tags: cosm-local-e2e-ci-virus-scan-worker:latest
+          cache-from: type=gha,scope=virus-scan-worker
+
       - name: Load Distribution Service image from Buildx cache
         uses: docker/build-push-action@v7
         with:
@@ -327,7 +384,7 @@ jobs:
           tags: cosm-local-e2e-ci-distribution-service:latest
           cache-from: type=gha,scope=distribution-service
 
-      - name: Run 4-service E2E smoke test
+      - name: Run 5-service E2E smoke test
         run: sh infra/local/scripts/e2e-smoke-test.sh
 
   ci-status:
@@ -337,6 +394,7 @@ jobs:
       - web
       - ingestion-api
       - conversion-worker
+      - virus-scan-worker
       - distribution-service
       - infra-local
       - e2e-smoke
@@ -350,6 +408,7 @@ jobs:
           WEB_RESULT: ${{ needs.web.result }}
           INGESTION_API_RESULT: ${{ needs.ingestion-api.result }}
           CONVERSION_WORKER_RESULT: ${{ needs.conversion-worker.result }}
+          VIRUS_SCAN_WORKER_RESULT: ${{ needs.virus-scan-worker.result }}
           DISTRIBUTION_SERVICE_RESULT: ${{ needs.distribution-service.result }}
           INFRA_LOCAL_RESULT: ${{ needs.infra-local.result }}
           E2E_SMOKE_RESULT: ${{ needs.e2e-smoke.result }}
@@ -361,6 +420,7 @@ jobs:
           echo "web: ${WEB_RESULT}"
           echo "ingestion-api: ${INGESTION_API_RESULT}"
           echo "conversion-worker: ${CONVERSION_WORKER_RESULT}"
+          echo "virus-scan-worker: ${VIRUS_SCAN_WORKER_RESULT}"
           echo "distribution-service: ${DISTRIBUTION_SERVICE_RESULT}"
           echo "infra-local: ${INFRA_LOCAL_RESULT}"
           echo "e2e-smoke: ${E2E_SMOKE_RESULT} (expected=${E2E_SMOKE_EXPECTED})"
@@ -374,6 +434,7 @@ jobs:
             "web:${WEB_RESULT}" \
             "ingestion-api:${INGESTION_API_RESULT}" \
             "conversion-worker:${CONVERSION_WORKER_RESULT}" \
+            "virus-scan-worker:${VIRUS_SCAN_WORKER_RESULT}" \
             "distribution-service:${DISTRIBUTION_SERVICE_RESULT}" \
             "infra-local:${INFRA_LOCAL_RESULT}" \
             "e2e-smoke:${E2E_SMOKE_RESULT}"; do
