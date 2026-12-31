@@ -26,6 +26,14 @@ pub const DEFAULT_PUBSUB_BASE_URL: &str = "https://pubsub.googleapis.com";
 pub const DEFAULT_JOBS_SUBSCRIPTION: &str = "cosm-conversion-jobs-worker";
 pub const DEFAULT_RESULTS_TOPIC: &str = "cosm-conversion-results";
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
+pub const DEFAULT_LEASE_EXTENSION_SECS: u64 = 60;
+pub const DEFAULT_LEASE_RENEW_INTERVAL_SECS: u64 = 20;
+pub const DEFAULT_MODIFY_DEADLINE_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_MAX_LEASE_DURATION_SECS: u64 = 1800;
+pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 20;
+pub const DEFAULT_MAX_DELIVERY_ATTEMPTS_FALLBACK: u32 = 10;
+pub const MIN_LEASE_EXTENSION_SECS: u64 = 10;
+pub const MAX_LEASE_EXTENSION_SECS: u64 = 600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -38,6 +46,12 @@ pub struct Config {
     pub jobs_subscription: String,
     pub results_topic: String,
     pub poll_interval_ms: u64,
+    pub lease_extension_secs: u64,
+    pub lease_renew_interval_secs: u64,
+    pub modify_deadline_timeout_secs: u64,
+    pub max_lease_duration_secs: u64,
+    pub shutdown_grace_secs: u64,
+    pub max_delivery_attempts_fallback: u32,
     pub worker_enabled: bool,
 }
 
@@ -46,6 +60,7 @@ pub enum ConfigError {
     InvalidHost { value: String, source: String },
     InvalidPort { value: String, source: String },
     InvalidValue { name: &'static str, value: String },
+    InvalidLeaseConfig { reason: String },
 }
 
 impl fmt::Display for ConfigError {
@@ -59,6 +74,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidValue { name, value } => {
                 write!(f, "invalid {name} value '{value}'")
+            }
+            Self::InvalidLeaseConfig { reason } => {
+                write!(f, "invalid lease configuration: {reason}")
             }
         }
     }
@@ -112,25 +130,45 @@ impl Config {
         let pubsub_base_url =
             lookup_normalized_url(&lookup, "PUBSUB_EMULATOR_HOST", DEFAULT_PUBSUB_BASE_URL)?;
 
-        let poll_interval_ms = match lookup("WORKER_POLL_INTERVAL_MS") {
-            Some(raw) => {
-                let parsed = raw
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| ConfigError::InvalidValue {
-                        name: "WORKER_POLL_INTERVAL_MS",
-                        value: raw.clone(),
-                    })?;
-                if parsed == 0 {
-                    return Err(ConfigError::InvalidValue {
-                        name: "WORKER_POLL_INTERVAL_MS",
-                        value: raw,
-                    });
-                }
-                parsed
-            }
-            None => DEFAULT_POLL_INTERVAL_MS,
-        };
+        let poll_interval_ms =
+            lookup_positive_u64(&lookup, "WORKER_POLL_INTERVAL_MS", DEFAULT_POLL_INTERVAL_MS)?;
+        let lease_extension_secs = lookup_positive_u64(
+            &lookup,
+            "WORKER_LEASE_EXTENSION_SECS",
+            DEFAULT_LEASE_EXTENSION_SECS,
+        )?;
+        let lease_renew_interval_secs = lookup_positive_u64(
+            &lookup,
+            "WORKER_LEASE_RENEW_INTERVAL_SECS",
+            DEFAULT_LEASE_RENEW_INTERVAL_SECS,
+        )?;
+        let modify_deadline_timeout_secs = lookup_positive_u64(
+            &lookup,
+            "WORKER_MODIFY_DEADLINE_TIMEOUT_SECS",
+            DEFAULT_MODIFY_DEADLINE_TIMEOUT_SECS,
+        )?;
+        let max_lease_duration_secs = lookup_positive_u64(
+            &lookup,
+            "WORKER_MAX_LEASE_DURATION_SECS",
+            DEFAULT_MAX_LEASE_DURATION_SECS,
+        )?;
+        let shutdown_grace_secs = lookup_positive_u64(
+            &lookup,
+            "WORKER_SHUTDOWN_GRACE_SECS",
+            DEFAULT_SHUTDOWN_GRACE_SECS,
+        )?;
+        let max_delivery_attempts_fallback = lookup_u32(
+            &lookup,
+            "WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK",
+            DEFAULT_MAX_DELIVERY_ATTEMPTS_FALLBACK,
+        )?;
+
+        validate_lease_config(
+            lease_extension_secs,
+            lease_renew_interval_secs,
+            modify_deadline_timeout_secs,
+            max_lease_duration_secs,
+        )?;
 
         let worker_enabled = match lookup("WORKER_ENABLED") {
             Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -156,12 +194,101 @@ impl Config {
             jobs_subscription,
             results_topic,
             poll_interval_ms,
+            lease_extension_secs,
+            lease_renew_interval_secs,
+            modify_deadline_timeout_secs,
+            max_lease_duration_secs,
+            shutdown_grace_secs,
+            max_delivery_attempts_fallback,
             worker_enabled,
         })
     }
 
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
+    }
+}
+
+fn validate_lease_config(
+    lease_extension_secs: u64,
+    lease_renew_interval_secs: u64,
+    modify_deadline_timeout_secs: u64,
+    max_lease_duration_secs: u64,
+) -> Result<(), ConfigError> {
+    if !(MIN_LEASE_EXTENSION_SECS..=MAX_LEASE_EXTENSION_SECS).contains(&lease_extension_secs) {
+        return Err(ConfigError::InvalidLeaseConfig {
+            reason: format!(
+                "WORKER_LEASE_EXTENSION_SECS must be between {MIN_LEASE_EXTENSION_SECS} and {MAX_LEASE_EXTENSION_SECS}, got {lease_extension_secs}"
+            ),
+        });
+    }
+    if lease_renew_interval_secs.saturating_mul(3) > lease_extension_secs {
+        return Err(ConfigError::InvalidLeaseConfig {
+            reason: format!(
+                "WORKER_LEASE_RENEW_INTERVAL_SECS * 3 ({} * 3) must be <= WORKER_LEASE_EXTENSION_SECS ({lease_extension_secs})",
+                lease_renew_interval_secs
+            ),
+        });
+    }
+    if modify_deadline_timeout_secs >= lease_renew_interval_secs {
+        return Err(ConfigError::InvalidLeaseConfig {
+            reason: format!(
+                "WORKER_MODIFY_DEADLINE_TIMEOUT_SECS ({modify_deadline_timeout_secs}) must be < WORKER_LEASE_RENEW_INTERVAL_SECS ({lease_renew_interval_secs})"
+            ),
+        });
+    }
+    if max_lease_duration_secs < lease_extension_secs {
+        return Err(ConfigError::InvalidLeaseConfig {
+            reason: format!(
+                "WORKER_MAX_LEASE_DURATION_SECS ({max_lease_duration_secs}) must be >= WORKER_LEASE_EXTENSION_SECS ({lease_extension_secs})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn lookup_positive_u64<F>(
+    lookup: &F,
+    key: &'static str,
+    default_value: u64,
+) -> Result<u64, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match lookup(key) {
+        Some(raw) => {
+            let parsed = raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| ConfigError::InvalidValue {
+                    name: key,
+                    value: raw.clone(),
+                })?;
+            if parsed == 0 {
+                return Err(ConfigError::InvalidValue {
+                    name: key,
+                    value: raw,
+                });
+            }
+            Ok(parsed)
+        }
+        None => Ok(default_value),
+    }
+}
+
+fn lookup_u32<F>(lookup: &F, key: &'static str, default_value: u32) -> Result<u32, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match lookup(key) {
+        Some(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| ConfigError::InvalidValue {
+                name: key,
+                value: raw,
+            }),
+        None => Ok(default_value),
     }
 }
 
@@ -348,8 +475,11 @@ mod tests {
     use tower::ServiceExt;
 
     use super::{
-        Config, ConfigError, DEFAULT_PORT, DEFAULT_PUBSUB_BASE_URL, DEFAULT_STORAGE_BASE_URL,
-        build_router, normalize_base_url, run,
+        Config, ConfigError, DEFAULT_LEASE_EXTENSION_SECS, DEFAULT_LEASE_RENEW_INTERVAL_SECS,
+        DEFAULT_MAX_DELIVERY_ATTEMPTS_FALLBACK, DEFAULT_MAX_LEASE_DURATION_SECS,
+        DEFAULT_MODIFY_DEADLINE_TIMEOUT_SECS, DEFAULT_PORT, DEFAULT_PUBSUB_BASE_URL,
+        DEFAULT_SHUTDOWN_GRACE_SECS, DEFAULT_STORAGE_BASE_URL, build_router, normalize_base_url,
+        run,
     };
 
     fn lookup_from<'a>(entries: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -426,6 +556,24 @@ mod tests {
         assert_eq!(config.socket_addr().to_string(), "0.0.0.0:8081");
         assert_eq!(config.storage_base_url, DEFAULT_STORAGE_BASE_URL);
         assert_eq!(config.pubsub_base_url, DEFAULT_PUBSUB_BASE_URL);
+        assert_eq!(config.lease_extension_secs, DEFAULT_LEASE_EXTENSION_SECS);
+        assert_eq!(
+            config.lease_renew_interval_secs,
+            DEFAULT_LEASE_RENEW_INTERVAL_SECS
+        );
+        assert_eq!(
+            config.modify_deadline_timeout_secs,
+            DEFAULT_MODIFY_DEADLINE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            config.max_lease_duration_secs,
+            DEFAULT_MAX_LEASE_DURATION_SECS
+        );
+        assert_eq!(config.shutdown_grace_secs, DEFAULT_SHUTDOWN_GRACE_SECS);
+        assert_eq!(
+            config.max_delivery_attempts_fallback,
+            DEFAULT_MAX_DELIVERY_ATTEMPTS_FALLBACK
+        );
         assert!(config.worker_enabled);
     }
 
@@ -437,6 +585,12 @@ mod tests {
             ("STORAGE_EMULATOR_HOST", "http://gcs-emulator:4443/"),
             ("PUBSUB_EMULATOR_HOST", "pubsub-emulator:8085"),
             ("WORKER_POLL_INTERVAL_MS", "250"),
+            ("WORKER_LEASE_EXTENSION_SECS", "90"),
+            ("WORKER_LEASE_RENEW_INTERVAL_SECS", "30"),
+            ("WORKER_MODIFY_DEADLINE_TIMEOUT_SECS", "15"),
+            ("WORKER_MAX_LEASE_DURATION_SECS", "600"),
+            ("WORKER_SHUTDOWN_GRACE_SECS", "15"),
+            ("WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK", "0"),
             ("WORKER_ENABLED", "false"),
         ]))
         .expect("valid config should succeed");
@@ -445,11 +599,104 @@ mod tests {
         assert_eq!(config.storage_base_url, "http://gcs-emulator:4443");
         assert_eq!(config.pubsub_base_url, "http://pubsub-emulator:8085");
         assert_eq!(config.poll_interval_ms, 250);
+        assert_eq!(config.lease_extension_secs, 90);
+        assert_eq!(config.lease_renew_interval_secs, 30);
+        assert_eq!(config.modify_deadline_timeout_secs, 15);
+        assert_eq!(config.max_lease_duration_secs, 600);
+        assert_eq!(config.shutdown_grace_secs, 15);
+        assert_eq!(config.max_delivery_attempts_fallback, 0);
         assert!(!config.worker_enabled);
         assert_eq!(
             normalize_base_url("https://storage.googleapis.com///"),
             "https://storage.googleapis.com"
         );
+    }
+
+    #[test]
+    fn config_accepts_lease_boundaries_and_rejects_invariant_violations() {
+        let min_boundary = Config::from_lookup(lookup_from(&[
+            ("WORKER_LEASE_EXTENSION_SECS", "10"),
+            ("WORKER_LEASE_RENEW_INTERVAL_SECS", "3"),
+            ("WORKER_MODIFY_DEADLINE_TIMEOUT_SECS", "2"),
+            ("WORKER_MAX_LEASE_DURATION_SECS", "10"),
+        ]))
+        .expect("minimum boundary should succeed");
+        assert_eq!(min_boundary.lease_extension_secs, 10);
+
+        let max_boundary = Config::from_lookup(lookup_from(&[
+            ("WORKER_LEASE_EXTENSION_SECS", "600"),
+            ("WORKER_LEASE_RENEW_INTERVAL_SECS", "200"),
+            ("WORKER_MODIFY_DEADLINE_TIMEOUT_SECS", "199"),
+            ("WORKER_MAX_LEASE_DURATION_SECS", "600"),
+        ]))
+        .expect("maximum boundary should succeed");
+        assert_eq!(max_boundary.lease_extension_secs, 600);
+
+        let lease_too_low =
+            Config::from_lookup(lookup_from(&[("WORKER_LEASE_EXTENSION_SECS", "9")]));
+        assert!(matches!(
+            lease_too_low,
+            Err(ConfigError::InvalidLeaseConfig { .. })
+        ));
+
+        let lease_too_high =
+            Config::from_lookup(lookup_from(&[("WORKER_LEASE_EXTENSION_SECS", "601")]));
+        assert!(matches!(
+            lease_too_high,
+            Err(ConfigError::InvalidLeaseConfig { .. })
+        ));
+
+        let renew_too_slow = Config::from_lookup(lookup_from(&[
+            ("WORKER_LEASE_EXTENSION_SECS", "60"),
+            ("WORKER_LEASE_RENEW_INTERVAL_SECS", "21"),
+            ("WORKER_MODIFY_DEADLINE_TIMEOUT_SECS", "5"),
+        ]));
+        assert!(matches!(
+            renew_too_slow,
+            Err(ConfigError::InvalidLeaseConfig { .. })
+        ));
+
+        let timeout_eq_renew = Config::from_lookup(lookup_from(&[
+            ("WORKER_LEASE_EXTENSION_SECS", "60"),
+            ("WORKER_LEASE_RENEW_INTERVAL_SECS", "20"),
+            ("WORKER_MODIFY_DEADLINE_TIMEOUT_SECS", "20"),
+        ]));
+        assert!(matches!(
+            timeout_eq_renew,
+            Err(ConfigError::InvalidLeaseConfig { .. })
+        ));
+
+        let timeout_zero =
+            Config::from_lookup(lookup_from(&[("WORKER_MODIFY_DEADLINE_TIMEOUT_SECS", "0")]));
+        assert!(matches!(
+            timeout_zero,
+            Err(ConfigError::InvalidValue { .. })
+        ));
+
+        let max_lease_below_lease = Config::from_lookup(lookup_from(&[
+            ("WORKER_LEASE_EXTENSION_SECS", "60"),
+            ("WORKER_MAX_LEASE_DURATION_SECS", "59"),
+        ]));
+        assert!(matches!(
+            max_lease_below_lease,
+            Err(ConfigError::InvalidLeaseConfig { .. })
+        ));
+
+        let shutdown_grace_zero =
+            Config::from_lookup(lookup_from(&[("WORKER_SHUTDOWN_GRACE_SECS", "0")]));
+        assert!(matches!(
+            shutdown_grace_zero,
+            Err(ConfigError::InvalidValue { .. })
+        ));
+
+        let bad_fallback = Config::from_lookup(lookup_from(&[(
+            "WORKER_MAX_DELIVERY_ATTEMPTS_FALLBACK",
+            "abc",
+        )]));
+        assert!(matches!(
+            bad_fallback,
+            Err(ConfigError::InvalidValue { .. })
+        ));
     }
 
     #[test]

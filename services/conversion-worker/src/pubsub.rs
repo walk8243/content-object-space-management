@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -13,8 +14,10 @@ use serde_json::json;
 pub struct ReceivedPubSubMessage {
     pub ack_id: String,
     pub message_id: String,
+    pub delivery_attempt: Option<u32>,
+    pub attributes: HashMap<String, String>,
     /// Decoded UTF-8 payload, or an error string when Base64 / UTF-8 decoding failed
-    /// so the worker can still acknowledge and discard malformed poison messages.
+    /// so the worker can Nack malformed poison messages toward the Dead Letter Topic.
     pub data: Result<String, String>,
 }
 
@@ -46,6 +49,14 @@ pub trait PubSubClient: Send + Sync {
         &self,
         subscription: &str,
         ack_ids: &[String],
+    ) -> impl Future<Output = Result<(), PubSubError>> + Send;
+
+    fn modify_ack_deadline(
+        &self,
+        subscription: &str,
+        ack_ids: &[String],
+        ack_deadline_seconds: u32,
+        timeout: Duration,
     ) -> impl Future<Output = Result<(), PubSubError>> + Send;
 }
 
@@ -86,6 +97,8 @@ struct PullEntry {
     #[serde(default)]
     ack_id: String,
     #[serde(default)]
+    delivery_attempt: Option<u32>,
+    #[serde(default)]
     message: PullMessage,
 }
 
@@ -96,6 +109,8 @@ struct PullMessage {
     message_id: String,
     #[serde(default)]
     data: String,
+    #[serde(default)]
+    attributes: Option<HashMap<String, String>>,
 }
 
 impl PubSubClient for GcpHttpPubSubClient {
@@ -159,6 +174,8 @@ impl PubSubClient for GcpHttpPubSubClient {
             messages.push(ReceivedPubSubMessage {
                 ack_id: entry.ack_id,
                 message_id: entry.message.message_id,
+                delivery_attempt: entry.delivery_attempt.filter(|&attempt| attempt > 0),
+                attributes: entry.message.attributes.unwrap_or_default(),
                 data: decoded,
             });
         }
@@ -231,11 +248,53 @@ impl PubSubClient for GcpHttpPubSubClient {
 
         Ok(())
     }
+
+    async fn modify_ack_deadline(
+        &self,
+        subscription: &str,
+        ack_ids: &[String],
+        ack_deadline_seconds: u32,
+        timeout: Duration,
+    ) -> Result<(), PubSubError> {
+        if ack_ids.is_empty() {
+            return Ok(());
+        }
+        let project = urlencoding::encode(&self.project_id);
+        let sub = urlencoding::encode(subscription);
+        let url = format!(
+            "{}/v1/projects/{project}/subscriptions/{sub}:modifyAckDeadline",
+            self.base_url
+        );
+
+        let response = self
+            .http
+            .post(&url)
+            // Override client-wide 20s timeout so lease renewals and shutdown Nacks stay bounded.
+            .timeout(timeout)
+            .json(&json!({
+                "ackIds": ack_ids,
+                "ackDeadlineSeconds": ack_deadline_seconds,
+            }))
+            .send()
+            .await
+            .map_err(|err| PubSubError(format!("modifyAckDeadline request failed: {err}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(PubSubError(format!(
+                "modifyAckDeadline returned HTTP {status}: {body}"
+            )));
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use axum::extract::State;
     use axum::http::StatusCode;
@@ -252,6 +311,8 @@ mod tests {
     struct MockPubSubState {
         published: Arc<Mutex<Vec<Value>>>,
         acked: Arc<Mutex<Vec<String>>>,
+        modified_deadlines: Arc<Mutex<Vec<Value>>>,
+        modify_delay: Arc<Mutex<Option<Duration>>>,
         last_pull: Arc<Mutex<Option<Value>>>,
     }
 
@@ -265,11 +326,21 @@ mod tests {
             "receivedMessages": [
                 {
                     "ackId": "ack-1",
-                    "message": { "messageId": "m-1", "data": valid_b64 }
+                    "deliveryAttempt": 2,
+                    "message": {
+                        "messageId": "m-1",
+                        "data": valid_b64,
+                        "attributes": { "jobId": "j1", "eventType": "conversion.requested" }
+                    }
                 },
                 {
                     "ackId": "ack-2",
-                    "message": { "messageId": "m-2", "data": "!!!not-base64!!!" }
+                    "deliveryAttempt": 0,
+                    "message": {
+                        "messageId": "m-2",
+                        "data": "!!!not-base64!!!",
+                        "attributes": null
+                    }
                 }
             ]
         }))
@@ -298,8 +369,20 @@ mod tests {
         StatusCode::OK
     }
 
+    async fn handle_modify_ack_deadline(
+        State(state): State<MockPubSubState>,
+        Json(body): Json<Value>,
+    ) -> StatusCode {
+        let delay = *state.modify_delay.lock().expect("lock");
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        state.modified_deadlines.lock().expect("lock").push(body);
+        StatusCode::OK
+    }
+
     #[tokio::test]
-    async fn pulls_publishes_and_acknowledges_via_rest() {
+    async fn pulls_publishes_acknowledges_and_modifies_deadline_via_rest() {
         let state = MockPubSubState::default();
         let app = Router::new()
             .route(
@@ -313,6 +396,10 @@ mod tests {
             .route(
                 "/v1/projects/cosm-local/subscriptions/jobs-sub:acknowledge",
                 post(handle_ack),
+            )
+            .route(
+                "/v1/projects/cosm-local/subscriptions/jobs-sub:modifyAckDeadline",
+                post(handle_modify_ack_deadline),
             )
             .with_state(state.clone());
 
@@ -328,7 +415,14 @@ mod tests {
         let pulled = client.pull("jobs-sub", 3).await.expect("pull");
         assert_eq!(pulled.len(), 2);
         assert_eq!(pulled[0].data.as_deref(), Ok(r#"{"jobId":"j1"}"#));
+        assert_eq!(pulled[0].delivery_attempt, Some(2));
+        assert_eq!(
+            pulled[0].attributes.get("jobId").map(String::as_str),
+            Some("j1")
+        );
         assert!(pulled[1].data.is_err());
+        assert_eq!(pulled[1].delivery_attempt, None);
+        assert!(pulled[1].attributes.is_empty());
 
         let pull_req = state
             .last_pull
@@ -338,6 +432,46 @@ mod tests {
             .expect("pull req");
         assert_eq!(pull_req["maxMessages"], 3);
         assert_eq!(pull_req["returnImmediately"], true);
+
+        client
+            .modify_ack_deadline(
+                "jobs-sub",
+                &["ack-1".to_owned()],
+                60,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("extend lease");
+        client
+            .modify_ack_deadline("jobs-sub", &["ack-2".to_owned()], 0, Duration::from_secs(5))
+            .await
+            .expect("explicit nack");
+        let modified = state.modified_deadlines.lock().expect("lock").clone();
+        assert_eq!(
+            modified,
+            vec![
+                json!({ "ackIds": ["ack-1"], "ackDeadlineSeconds": 60 }),
+                json!({ "ackIds": ["ack-2"], "ackDeadlineSeconds": 0 }),
+            ]
+        );
+
+        // Verify per-request timeout overrides the client default 20s timeout.
+        *state.modify_delay.lock().expect("lock") = Some(Duration::from_millis(250));
+        let started = Instant::now();
+        let timeout_err = client
+            .modify_ack_deadline(
+                "jobs-sub",
+                &["ack-1".to_owned()],
+                60,
+                Duration::from_millis(40),
+            )
+            .await;
+        assert!(timeout_err.is_err(), "expected per-request timeout error");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "per-request timeout did not trigger promptly"
+        );
+        *state.modify_delay.lock().expect("lock") = None;
 
         client
             .publish_json("results-topic", &json!({ "status": "ready" }))
