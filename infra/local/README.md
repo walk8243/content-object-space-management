@@ -82,7 +82,7 @@ docker compose -f infra/local/compose.yaml logs -f emulator-init
 docker compose -f infra/local/compose.yaml ps -a
 ```
 
-`emulator-init` のログに `All emulator resources are initialized.` が出力され、`ps -a` で `postgres` と `pubsub-emulator` が `healthy`、`gcs-emulator` が `running`、`emulator-init` が `exited (0)` になっていれば起動完了です。
+`emulator-init` のログに `All emulator resources are initialized.` が出力され、`ps -a` で `postgres`・`pubsub-emulator`・`clamav` が `healthy`、`gcs-emulator` が `running`、`emulator-init` が `exited (0)` になっていれば起動完了です。
 
 ### 起動（インフラ基盤 + 4 サービス一括 E2E 環境）
 
@@ -156,7 +156,7 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/smoke-test.ps1
 
 ### 隔離動作と自動クリーンアップ
 
-- 専用の Compose プロジェクト名（デフォルト: `cosm-local-smoke-<pid>`）と非衝突のデフォルトポート（`15432` / `14443` / `18085`）で起動し、ローカルの `infra/local/.env` カスタマイズや既存 `cosm-local` 環境に影響を与えません。
+- 専用の Compose プロジェクト名（デフォルト: `cosm-local-smoke-<pid>`）と非衝突のデフォルトポート（`15432` / `14443` / `18085` / `13310`）で起動し、ローカルの `infra/local/.env` カスタマイズや既存 `cosm-local` 環境に影響を与えません。
 - 成功・失敗にかかわらず終了時に `docker compose down -v --remove-orphans` を実行してテスト用コンテナ・ボリュームを削除します。失敗時は削除前に `ps -a` とコンテナログを標準エラー出力へダンプします。
 
 ### 上書き可能な環境変数
@@ -184,7 +184,7 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/smoke-test.ps1
 
 ## 最小 E2E 自動スモークテスト（`--profile app`）
 
-インフラ基盤 + 4 サービスを隔離プロジェクト（デフォルト: `cosm-local-e2e-<pid>`、非衝突ポート `25432` / `24443` / `28085` / `28080` / `28081` / `28082` / `23000`）で一括起動し、「画像アップロード → 非同期 `thumbnail_png` 変換 → `ready` 反映 → Read 専用配信検証（`405` 含む）→ 元画像/サムネイル PNG 寸法検証（`640x480` / `320x240`）」までを自動検証します。終了時は成否にかかわらず `--profile app down -v --remove-orphans --rmi local`（`E2E_NO_BUILD=1` 指定時は `--rmi local` 省略）でクリーンアップします。
+インフラ基盤 + 4 サービスを隔離プロジェクト（デフォルト: `cosm-local-e2e-<pid>`、非衝突ポート `25432` / `24443` / `28085` / `23310` / `28080` / `28081` / `28082` / `23000`）で一括起動し、「画像アップロード → 非同期 `thumbnail_png` 変換 → `ready` 反映 → Read 専用配信検証（`405` 含む）→ 元画像/サムネイル PNG 寸法検証（`640x480` / `320x240`）」までを自動検証します。終了時は成否にかかわらず `--profile app down -v --remove-orphans --rmi local`（`E2E_NO_BUILD=1` 指定時は `--rmi local` 省略）でクリーンアップします。
 
 GitHub Actions CI（[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) の `e2e-smoke` ジョブ）でも、4 サービス（`apps/web`, `services/ingestion-api`, `services/conversion-worker`, `services/distribution-service`）・`infra/local/**`・CI 定義（`.github/workflows/ci.yml`, `.github/actions/**`）の変更を含む PR・`main` への push・手動実行（`workflow_dispatch`）時に、各サービス検証および `infra-local` ジョブの完了（成功またはスキップ）後に段階実行されます。CI 上では `E2E_COMPOSE_PROJECT_NAME=cosm-local-e2e-ci` を固定し、Buildx GitHub Actions キャッシュ（`type=gha,scope=<service>`）から 4 サービスのイメージをロードしたうえで、`E2E_NO_BUILD=1`（`--no-build` 明示）で `sh infra/local/scripts/e2e-smoke-test.sh` を実行します（ドキュメントのみの変更 PR ではスキップされます）。
 
@@ -291,11 +291,12 @@ curl -fsS -X POST \
 # clamd 疎通確認（PONG が返ること）
 printf 'PING\n' | nc -w 5 localhost 3310
 
-# Quarantine バケットへの XML API PUT（OBJECT_FINALIZE が発火）
+# Quarantine バケットへの署名付き XML API PUT（OBJECT_FINALIZE が発火）
+# ※ fake-gcs-server は暗号署名検証をスキップしますが、signedUpload ルート選択に X-Goog-Algorithm クエリが必須です
 curl -fsS -X PUT \
   -H "Content-Type: image/png" \
   --data "quarantine test" \
-  "http://localhost:4443/cosm-quarantine-local/smoke/manual.png"
+  "http://localhost:4443/cosm-quarantine-local/smoke/manual.png?X-Goog-Algorithm=GOOG4-RSA-SHA256"
 
 # Quarantine イベントの Pull
 curl -fsS -X POST \
@@ -311,6 +312,7 @@ curl -fsS -X POST \
 | PostgreSQL (`cosm` / `cosm`) | `postgresql://cosm:cosm_local_dev@localhost:5432/cosm` | `postgresql://cosm:cosm_local_dev@postgres:5432/cosm` |
 | Cloud Storage エミュレータ | `STORAGE_EMULATOR_HOST=http://localhost:4443` | `STORAGE_EMULATOR_HOST=http://gcs-emulator:4443` |
 | Cloud Pub/Sub エミュレータ | `PUBSUB_EMULATOR_HOST=localhost:8085` | `PUBSUB_EMULATOR_HOST=pubsub-emulator:8085` |
+| ClamAV (`clamd`) | `CLAMD_HOST=localhost`, `CLAMD_PORT=3310` | `CLAMD_HOST=clamav`, `CLAMD_PORT=3310` |
 | GCP プロジェクト ID | `GCP_PROJECT_ID=cosm-local` | `GCP_PROJECT_ID=cosm-local` |
 
 - `Ingestion API` (Spring Boot) は Write 窓口として PostgreSQL・Cloud Storage・Cloud Pub/Sub に接続します。
@@ -319,6 +321,6 @@ curl -fsS -X POST \
 
 ## トラブルシューティング
 
-- **ポートが競合する場合**: `infra/local/.env` で `POSTGRES_PORT` / `GCS_PORT` / `PUBSUB_PORT` を変更し、再起動してください。
+- **ポートが競合する場合**: `infra/local/.env` で `POSTGRES_PORT` / `GCS_PORT` / `PUBSUB_PORT` / `CLAMD_PORT` を変更し（`GCS_PORT` 変更時は `GCS_PUBLIC_BASE_URL` のポートも合わせて変更）、再起動してください。
 - **Windows で `init-emulators.sh` がエラーになる場合**: 改行コードが CRLF になっていないか確認し、LF に保ってください。`compose.yaml` は `entrypoint: ["sh", "/scripts/init-emulators.sh"]` としているため、実行権限差異は回避されます。
 - **`fake-gcs-server` の起動待機がタイムアウトする場合**: `docker compose -f infra/local/compose.yaml logs gcs-emulator` でエラー内容を確認してください。

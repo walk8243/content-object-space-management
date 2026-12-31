@@ -229,15 +229,17 @@ verify_quarantine_finalize_notifications() {
   v_obj_encoded="smoke%2Fverified-put.png"
   sub_base="${PUBSUB_EMULATOR_URL}/v1/projects/${GCP_PROJECT_ID}/subscriptions/${PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS}"
 
+  q_signed_query="X-Goog-Algorithm=GOOG4-RSA-SHA256"
+
   log "Checking CORS preflight headers on Quarantine XML API endpoint..."
   status="$(http_req -D "${HDR_FILE}" -X OPTIONS \
     -H "Host: ${GCS_PUBLIC_HOST}" \
     -H "Origin: http://localhost:3000" \
     -H "Access-Control-Request-Method: PUT" \
     -H "Access-Control-Request-Headers: Content-Type,X-Goog-Content-Length-Range,X-Goog-Meta-Cosm-Object-Id,X-Goog-Meta-Cosm-Job-Id" \
-    "${GCS_EMULATOR_URL}/${GCS_BUCKET_QUARANTINE}/${q_obj_name}")"
+    "${GCS_EMULATOR_URL}/${GCS_BUCKET_QUARANTINE}/${q_obj_name}?${q_signed_query}")"
   assert_status "CORS preflight OPTIONS on ${GCS_BUCKET_QUARANTINE}" "${status}" 200 204
-  for required_hdr in X-Goog-Content-Length-Range X-Goog-Meta-Cosm-Object-Id X-Goog-Meta-Cosm-Job-Id; do
+  for required_hdr in Content-Type X-Goog-Content-Length-Range X-Goog-Meta-Cosm-Object-Id X-Goog-Meta-Cosm-Job-Id; do
     if ! grep -i "^access-control-allow-headers:" "${HDR_FILE}" | grep -iq "${required_hdr}"; then
       printf '[smoke-checks] Response headers:\n' >&2
       cat "${HDR_FILE}" >&2
@@ -246,7 +248,9 @@ verify_quarantine_finalize_notifications() {
   done
   log "Verified CORS preflight allows required signed PUT headers."
 
-  log "Uploading test object via XML API PUT to Quarantine bucket (${GCS_BUCKET_QUARANTINE}/${q_obj_name})..."
+  # fake-gcs-server routes XML API PUT /{bucket}/{object} on -public-host to signedUpload
+  # when X-Goog-Algorithm is present in the query string (matching ADR 0003 V4 signed URLs).
+  log "Uploading test object via signed XML API PUT to Quarantine bucket (${GCS_BUCKET_QUARANTINE}/${q_obj_name})..."
   status="$(http_req -X PUT \
     -H "Host: ${GCS_PUBLIC_HOST}" \
     -H "Content-Type: image/png" \
@@ -254,8 +258,8 @@ verify_quarantine_finalize_notifications() {
     -H "X-Goog-Meta-Cosm-Object-Id: 11111111-1111-1111-1111-111111111111" \
     -H "X-Goog-Meta-Cosm-Job-Id: 22222222-2222-2222-2222-222222222222" \
     --data "quarantine-smoke!" \
-    "${GCS_EMULATOR_URL}/${GCS_BUCKET_QUARANTINE}/${q_obj_name}")"
-  assert_status "XML API PUT to ${GCS_BUCKET_QUARANTINE}" "${status}" 200 201
+    "${GCS_EMULATOR_URL}/${GCS_BUCKET_QUARANTINE}/${q_obj_name}?${q_signed_query}")"
+  assert_status "Signed XML API PUT to ${GCS_BUCKET_QUARANTINE}" "${status}" 200 201
 
   received_event=0
   attempt=0
@@ -314,13 +318,13 @@ verify_quarantine_finalize_notifications() {
   fi
   log "Verified Quarantine DELETE did not emit notification."
 
-  log "Uploading test object via XML API PUT to Verified bucket (${GCS_BUCKET_VERIFIED}/${v_obj_name})..."
+  log "Uploading test object via signed XML API PUT to Verified bucket (${GCS_BUCKET_VERIFIED}/${v_obj_name})..."
   status="$(http_req -X PUT \
     -H "Host: ${GCS_PUBLIC_HOST}" \
     -H "Content-Type: image/png" \
     --data "verified-no-event" \
-    "${GCS_EMULATOR_URL}/${GCS_BUCKET_VERIFIED}/${v_obj_name}")"
-  assert_status "XML API PUT to ${GCS_BUCKET_VERIFIED}" "${status}" 200 201
+    "${GCS_EMULATOR_URL}/${GCS_BUCKET_VERIFIED}/${v_obj_name}?${q_signed_query}")"
+  assert_status "Signed XML API PUT to ${GCS_BUCKET_VERIFIED}" "${status}" 200 201
   sleep 2
   status="$(http_req -X POST \
     -H 'Content-Type: application/json' \
