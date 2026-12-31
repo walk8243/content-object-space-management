@@ -1,4 +1,7 @@
 export const MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024;
+export const MAX_SPACE_SLUG_LENGTH = 64;
+export const MAX_SPACE_NAME_LENGTH = 255;
+export const MAX_SAFE_STORAGE_QUOTA_BYTES = Number.MAX_SAFE_INTEGER;
 export const SUPPORTED_IMAGE_MIME_TYPES = [
   "image/jpeg",
   "image/png",
@@ -9,6 +12,12 @@ const SUPPORTED_IMAGE_MIME_SET = new Set<string>(SUPPORTED_IMAGE_MIME_TYPES);
 const SUPPORTED_IMAGE_EXTENSION_REGEX = /\.(?:jpe?g|png|webp)$/i;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TYPE_NAME_REGEX = /^[a-z0-9_]{1,64}$/;
+const SPACE_SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const POSITIVE_DECIMAL_REGEX = /^\d+(?:\.\d+)?$/;
+const BYTES_PER_KB = 1024;
+const BYTES_PER_MB = 1024 * 1024;
+const BYTES_PER_GB = 1024 * 1024 * 1024;
+const BYTES_PER_TB = 1024 * 1024 * 1024 * 1024;
 
 export type ConversionStatus = "pending" | "processing" | "ready" | "failed";
 export type ObjectStatus = "active" | "archived" | "deleted";
@@ -45,8 +54,17 @@ export interface CosmSpaceItem {
   readonly id: string;
   readonly slug: string;
   readonly name: string;
+  readonly maxStorageBytes: number | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export type StorageQuotaUnit = "MB" | "GB";
+
+export interface CreateSpaceInput {
+  readonly slug: string;
+  readonly name: string;
+  readonly maxStorageBytes: number | null;
 }
 
 export interface SpacesDirectoryResponse {
@@ -81,12 +99,153 @@ export function isValidTypeName(value: string): boolean {
   return TYPE_NAME_REGEX.test(value);
 }
 
+export function isValidSpaceSlug(value: string): boolean {
+  return value.length >= 1 && value.length <= MAX_SPACE_SLUG_LENGTH && SPACE_SLUG_REGEX.test(value);
+}
+
+export function suggestSpaceSlug(name: string): string {
+  const collapsed = name
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]+/g, "-")
+    .replaceAll(/^-+|-+$/g, "");
+  return collapsed.slice(0, MAX_SPACE_SLUG_LENGTH).replaceAll(/-+$/g, "");
+}
+
+function containsIsoControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if ((code >= 0x00 && code <= 0x1f) || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function parseQuotaInputToBytes(
+  rawInput: string,
+  unit: StorageQuotaUnit,
+): { readonly bytes: number | null; readonly error: string | null } {
+  const trimmed = rawInput.trim();
+  if (trimmed.length === 0) {
+    return { bytes: null, error: null };
+  }
+  if (!POSITIVE_DECIMAL_REGEX.test(trimmed)) {
+    return { bytes: null, error: "ストレージ容量上限は正の数値で入力してください。" };
+  }
+
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return { bytes: null, error: "ストレージ容量上限は 0 より大きい数値で入力してください。" };
+  }
+
+  const multiplier = unit === "GB" ? BYTES_PER_GB : BYTES_PER_MB;
+  const rawBytes = parsed * multiplier;
+  const bytes = Math.round(rawBytes);
+  if (!Number.isFinite(rawBytes) || !Number.isSafeInteger(bytes) || bytes < 1) {
+    return {
+      bytes: null,
+      error: `ストレージ容量上限は 1 バイト以上、${MAX_SAFE_STORAGE_QUOTA_BYTES} バイト以下の範囲で指定してください。`,
+    };
+  }
+
+  return { bytes, error: null };
+}
+
+export function validateCreateSpacePayload(
+  payload: unknown,
+): { readonly data: CreateSpaceInput | null; readonly error: string | null } {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return { data: null, error: "リクエストボディは JSON オブジェクトである必要があります。" };
+  }
+
+  const record = payload as Record<string, unknown>;
+  if (typeof record.slug !== "string") {
+    return { data: null, error: "slug は必須の文字列です。" };
+  }
+  const slug = record.slug.trim();
+  if (!isValidSpaceSlug(slug)) {
+    return {
+      data: null,
+      error: `slug は半角英小文字・数字・単一ハイフンの 1〜${MAX_SPACE_SLUG_LENGTH} 文字で指定してください。`,
+    };
+  }
+
+  if (typeof record.name !== "string") {
+    return { data: null, error: "表示名は必須の文字列です。" };
+  }
+  const name = record.name.trim();
+  if (name.length < 1 || name.length > MAX_SPACE_NAME_LENGTH) {
+    return {
+      data: null,
+      error: `表示名は 1〜${MAX_SPACE_NAME_LENGTH} 文字で指定してください。`,
+    };
+  }
+  if (containsIsoControlChar(name)) {
+    return { data: null, error: "表示名に制御文字を含めることはできません。" };
+  }
+
+  let maxStorageBytes: number | null = null;
+  if (record.maxStorageBytes !== undefined && record.maxStorageBytes !== null) {
+    const rawQuota = record.maxStorageBytes;
+    if (
+      typeof rawQuota !== "number" ||
+      !Number.isSafeInteger(rawQuota) ||
+      rawQuota < 1 ||
+      rawQuota > MAX_SAFE_STORAGE_QUOTA_BYTES
+    ) {
+      return {
+        data: null,
+        error: `maxStorageBytes は null または 1〜${MAX_SAFE_STORAGE_QUOTA_BYTES} の整数で指定してください。`,
+      };
+    }
+    maxStorageBytes = rawQuota;
+  }
+
+  return {
+    data: { slug, name, maxStorageBytes },
+    error: null,
+  };
+}
+
 function readNonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") {
     return null;
   }
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+export function parseUpstreamSpaceItem(item: unknown): CosmSpaceItem | null {
+  if (typeof item !== "object" || item === null || Array.isArray(item)) {
+    return null;
+  }
+
+  const record = item as Record<string, unknown>;
+  const id = readNonEmptyString(record.id);
+  const slug = readNonEmptyString(record.slug);
+  const name = readNonEmptyString(record.name);
+  const createdAt = readNonEmptyString(record.createdAt);
+  const updatedAt = readNonEmptyString(record.updatedAt);
+
+  if (!id || !isValidUuid(id) || !slug || !name || !createdAt || !updatedAt) {
+    return null;
+  }
+
+  let maxStorageBytes: number | null = null;
+  if (record.maxStorageBytes !== undefined && record.maxStorageBytes !== null) {
+    const rawQuota = record.maxStorageBytes;
+    if (
+      typeof rawQuota !== "number" ||
+      !Number.isSafeInteger(rawQuota) ||
+      rawQuota < 1 ||
+      rawQuota > MAX_SAFE_STORAGE_QUOTA_BYTES
+    ) {
+      return null;
+    }
+    maxStorageBytes = rawQuota;
+  }
+
+  return { id, slug, name, maxStorageBytes, createdAt, updatedAt };
 }
 
 export function parseUpstreamSpacesList(payload: unknown): CosmSpaceItem[] | null {
@@ -96,21 +255,11 @@ export function parseUpstreamSpacesList(payload: unknown): CosmSpaceItem[] | nul
 
   const parsed: CosmSpaceItem[] = [];
   for (const item of payload) {
-    if (typeof item !== "object" || item === null) {
+    const space = parseUpstreamSpaceItem(item);
+    if (!space) {
       return null;
     }
-    const record = item as Record<string, unknown>;
-    const id = readNonEmptyString(record.id);
-    const slug = readNonEmptyString(record.slug);
-    const name = readNonEmptyString(record.name);
-    const createdAt = readNonEmptyString(record.createdAt);
-    const updatedAt = readNonEmptyString(record.updatedAt);
-
-    if (!id || !isValidUuid(id) || !slug || !name || !createdAt || !updatedAt) {
-      return null;
-    }
-
-    parsed.push({ id, slug, name, createdAt, updatedAt });
+    parsed.push(space);
   }
 
   return parsed;
@@ -228,11 +377,24 @@ export function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
     return "-";
   }
-  if (bytes < 1024) {
+  if (bytes < BYTES_PER_KB) {
     return `${bytes} B`;
   }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < BYTES_PER_MB) {
+    return `${(bytes / BYTES_PER_KB).toFixed(1)} KB`;
   }
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < BYTES_PER_GB) {
+    return `${(bytes / BYTES_PER_MB).toFixed(2)} MB`;
+  }
+  if (bytes < BYTES_PER_TB) {
+    return `${(bytes / BYTES_PER_GB).toFixed(2)} GB`;
+  }
+  return `${(bytes / BYTES_PER_TB).toFixed(2)} TB`;
+}
+
+export function formatSpaceQuota(maxStorageBytes: number | null | undefined): string {
+  if (maxStorageBytes === null || maxStorageBytes === undefined) {
+    return "無制限";
+  }
+  return formatBytes(maxStorageBytes);
 }

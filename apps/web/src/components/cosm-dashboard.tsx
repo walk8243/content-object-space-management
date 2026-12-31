@@ -8,6 +8,7 @@ import {
   buildSpaceSelectOptions,
   findSpaceById,
   formatBytes,
+  formatSpaceQuota,
   hasActiveConversions,
   isSpaceRegistered,
   parseSpacesDirectoryResponse,
@@ -18,6 +19,7 @@ import {
   type CosmObjectType,
   type CosmSpaceItem,
 } from "../lib/cosm-types.ts";
+import { SpaceCreateForm } from "./space-create-form.tsx";
 
 const POLL_INTERVAL_MS = 2000;
 
@@ -96,6 +98,9 @@ export function CosmDashboard({
   const [hasLoadedSpaces, setHasLoadedSpaces] = useState(false);
   const [isSpacesLoading, setIsSpacesLoading] = useState(!initialConfigError);
   const [spacesError, setSpacesError] = useState<string | null>(null);
+  const [isCreateFormOpen, setIsCreateFormOpen] = useState(false);
+  const [isCreatingSpace, setIsCreatingSpace] = useState(false);
+  const [spaceCreateSuccess, setSpaceCreateSuccess] = useState<string | null>(null);
 
   const [objects, setObjects] = useState<readonly CosmObjectItem[]>([]);
   const [isLoading, setIsLoading] = useState(!initialConfigError);
@@ -239,7 +244,7 @@ export function CosmDashboard({
   const handleSpaceChange = useCallback(
     (event: ChangeEvent<HTMLSelectElement>) => {
       const nextSpaceId = event.target.value;
-      if (hasConfigError || isUploading || nextSpaceId === selectedSpaceId) {
+      if (hasConfigError || isUploading || isCreatingSpace || nextSpaceId === selectedSpaceId) {
         return;
       }
 
@@ -257,12 +262,46 @@ export function CosmDashboard({
       setBrokenImages({});
       setUploadSuccess(null);
       setUploadError(null);
+      setSpaceCreateSuccess(null);
     },
-    [hasConfigError, isUploading, selectedSpaceId],
+    [hasConfigError, isCreatingSpace, isUploading, selectedSpaceId],
+  );
+
+  const handleSpaceCreated = useCallback(
+    (createdSpace: CosmSpaceItem) => {
+      activeFetchAbortRef.current?.abort();
+      isFetchingRef.current = false;
+      fetchSeqRef.current += 1;
+
+      setSpaces((prev) => [
+        ...prev.filter((space) => space.id.toLowerCase() !== createdSpace.id.toLowerCase()),
+        createdSpace,
+      ]);
+      setHasLoadedSpaces(true);
+      setSpacesError(null);
+
+      selectedSpaceIdRef.current = createdSpace.id;
+      setSelectedSpaceId(createdSpace.id);
+      setObjects([]);
+      setIsLoading(true);
+      setIsRefreshing(false);
+      setListError(null);
+      setLastUpdatedAt(null);
+      setBrokenImages({});
+      setUploadSuccess(null);
+      setUploadError(null);
+      setIsCreateFormOpen(false);
+      setSpaceCreateSuccess(
+        `Space「${createdSpace.name} (${createdSpace.slug})」を作成し、対象 Space に切り替えました。`,
+      );
+
+      void fetchSpaces();
+    },
+    [fetchSpaces],
   );
 
   const handleManualRefresh = useCallback(() => {
-    if (initialConfigError) {
+    if (initialConfigError || isCreatingSpace) {
       return;
     }
     setBrokenImages({});
@@ -270,7 +309,7 @@ export function CosmDashboard({
     setIsSpacesLoading(true);
     void fetchSpaces();
     void fetchObjects(true);
-  }, [fetchObjects, fetchSpaces, initialConfigError]);
+  }, [fetchObjects, fetchSpaces, initialConfigError, isCreatingSpace]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -418,7 +457,7 @@ export function CosmDashboard({
   }, [isPollingActive, fetchObjects]);
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
-    if (hasConfigError) {
+    if (hasConfigError || isCreatingSpace) {
       return;
     }
     setUploadSuccess(null);
@@ -444,12 +483,13 @@ export function CosmDashboard({
 
   async function handleUploadSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (hasConfigError || isUploading) {
+    if (hasConfigError || isUploading || isCreatingSpace) {
       return;
     }
 
     setUploadSuccess(null);
     setUploadError(null);
+    setSpaceCreateSuccess(null);
 
     if (!selectedFile) {
       setFileError("アップロードする画像ファイル（JPEG / PNG / WebP）を選択してください。");
@@ -570,13 +610,24 @@ export function CosmDashboard({
               {isSpacesLoading && !hasLoadedSpaces ? (
                 <span className="text-[11px] text-zinc-500 dark:text-zinc-400">読み込み中...</span>
               ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  setIsCreateFormOpen((prev) => !prev);
+                  setSpaceCreateSuccess(null);
+                }}
+                disabled={isUploading || isCreatingSpace || hasConfigError}
+                className="rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-800 transition hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
+              >
+                {isCreateFormOpen ? "作成フォームを閉じる" : "+ 新規 Space"}
+              </button>
             </div>
           </div>
           <select
             id="space-select"
             value={selectedSpaceId}
             onChange={handleSpaceChange}
-            disabled={isUploading || hasConfigError}
+            disabled={isUploading || isCreatingSpace || hasConfigError}
             className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
           >
             {spaceOptions.map((option) => (
@@ -588,6 +639,8 @@ export function CosmDashboard({
           <p className="break-all font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
             Space ID: {selectedSpaceId}
             {activeSpace ? ` / slug: ${activeSpace.slug}` : ""}
+            {" / "}
+            クォータ上限: {activeSpace ? formatSpaceQuota(activeSpace.maxStorageBytes) : "-"}
           </p>
         </div>
         <div className="rounded-lg border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
@@ -607,6 +660,24 @@ export function CosmDashboard({
         </div>
       </section>
 
+      {isCreateFormOpen ? (
+        <SpaceCreateForm
+          disabled={isUploading || hasConfigError}
+          onCreated={handleSpaceCreated}
+          onCancel={() => setIsCreateFormOpen(false)}
+          onSubmittingChange={setIsCreatingSpace}
+        />
+      ) : null}
+
+      {spaceCreateSuccess ? (
+        <div
+          role="status"
+          className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-200"
+        >
+          {spaceCreateSuccess}
+        </div>
+      ) : null}
+
       {spacesError ? (
         <div
           role="alert"
@@ -616,7 +687,7 @@ export function CosmDashboard({
           <button
             type="button"
             onClick={handleManualRefresh}
-            disabled={isRefreshing || hasConfigError}
+            disabled={isRefreshing || isCreatingSpace || hasConfigError}
             className="rounded-md border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
           >
             再試行
@@ -652,13 +723,13 @@ export function CosmDashboard({
               type="file"
               accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
               onChange={handleFileChange}
-              disabled={isUploading || hasConfigError}
+              disabled={isUploading || isCreatingSpace || hasConfigError}
               aria-label="アップロードする画像ファイル"
               className="block w-full cursor-pointer rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm text-zinc-800 file:mr-4 file:cursor-pointer file:rounded-md file:border-0 file:bg-zinc-900 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-white hover:file:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:file:bg-zinc-100 dark:file:text-zinc-900 dark:hover:file:bg-zinc-300"
             />
             <button
               type="submit"
-              disabled={isUploading || !selectedFile || hasConfigError}
+              disabled={isUploading || isCreatingSpace || !selectedFile || hasConfigError}
               className="inline-flex shrink-0 items-center justify-center rounded-lg bg-zinc-900 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-300"
             >
               {isUploading ? "アップロード中..." : "アップロード"}
@@ -729,7 +800,7 @@ export function CosmDashboard({
             <button
               type="button"
               onClick={handleManualRefresh}
-              disabled={isRefreshing || hasConfigError}
+              disabled={isRefreshing || isCreatingSpace || hasConfigError}
               className="inline-flex items-center justify-center rounded-lg border border-zinc-300 bg-white px-3.5 py-1.5 text-sm font-medium text-zinc-800 transition hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
             >
               {isRefreshing ? "更新中..." : "更新"}
@@ -746,7 +817,7 @@ export function CosmDashboard({
             <button
               type="button"
               onClick={handleManualRefresh}
-              disabled={isRefreshing || hasConfigError}
+              disabled={isRefreshing || isCreatingSpace || hasConfigError}
               className="rounded-md border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
             >
               再試行

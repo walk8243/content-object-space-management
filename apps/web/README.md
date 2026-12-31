@@ -4,7 +4,8 @@ Next.js（TypeScript / npm / App Router / `output: "standalone"`）で構築し�
 
 ## 主な機能
 
-- ランタイム環境変数 `COSM_DEFAULT_SPACE_ID` を初期選択とした Space 一覧動的取得（`GET /api/spaces`）と Space 切り替え UI（未登録時は警告を表示しつつ既存 Space へ切り替え可能、リロード時は初期選択へ復帰）
+- ランタイム環境変数 `COSM_DEFAULT_SPACE_ID` を初期選択とした Space 一覧動的取得（`GET /api/spaces`）・Space 切り替え UI（未登録時は警告を表示しつつ既存 Space へ切り替え可能、リロード時は初期選択へ復帰）
+- 新規 Space 作成フォーム（`POST /api/spaces`、任意のストレージ容量上限 MB/GB 指定・未入力で無制限）および選択中 Space のクォータ上限表示（作成成功時は一覧を再同期し作成 Space へ自動切り替え）
 - 選択中 Space への画像アップロード（JPEG / PNG / WebP、上限 10 MB）
 - Object 一覧・各 Type（`original`, `thumbnail_png`）の変換ステータス表示（`pending` / `processing` / `ready` / `failed`）
 - 未完了ジョブが存在する間の 2 秒自動ポーリングおよび手動更新
@@ -18,6 +19,7 @@ Next.js（TypeScript / npm / App Router / `output: "standalone"`）で構築し�
 | :--- | :--- | :--- |
 | `GET /api/health` | なし | Web UI ヘルスチェック |
 | `GET /api/spaces` | Ingestion API (`INGESTION_API_URL`) | Space 一覧およびランタイム `defaultSpaceId` の取得 |
+| `POST /api/spaces` | Ingestion API (`INGESTION_API_URL`) | 新規 Space 作成（`slug`, `name`, 任意の `maxStorageBytes`） |
 | `GET /api/spaces/[spaceId]/objects` | Ingestion API (`INGESTION_API_URL`) | Object / Type 一覧・変換ステータス取得 |
 | `POST /api/spaces/[spaceId]/objects` | Ingestion API (`INGESTION_API_URL`) | `multipart/form-data` 画像アップロード |
 | `GET` / `HEAD` `/api/media/[spaceId]/[objectId]/[typeName]` | Distribution Service (`DISTRIBUTION_SERVICE_URL`, Read 専用) | 画像実体（`original` / `thumbnail_png`）配信プロキシ |
