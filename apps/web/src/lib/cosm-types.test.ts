@@ -18,28 +18,36 @@ import {
   formatBytes,
   formatSpaceQuota,
   hasActiveConversions,
+  isObjectInProgress,
   isSpaceRegistered,
   isValidSpaceSlug,
   isValidTypeName,
   isValidUuid,
+  parseCreateUploadSessionResponse,
   parseQuotaInputToBytes,
   parseSpacesDirectoryResponse,
   parseUpstreamSpaceItem,
   parseUpstreamSpacesList,
+  resolveUploadMimeType,
   suggestSpaceSlug,
   validateCreateSpacePayload,
+  validateCreateUploadSessionPayload,
   validateUploadFile,
   type CosmObjectItem,
   type CosmSpaceItem,
+  type ObjectStatus,
 } from "./cosm-types.ts";
 
-function sampleObject(statuses: readonly ("pending" | "processing" | "ready" | "failed")[]): CosmObjectItem {
+function sampleObject(
+  statuses: readonly ("pending" | "processing" | "ready" | "failed")[],
+  objectStatus: ObjectStatus = "active",
+): CosmObjectItem {
   return {
     id: "11111111-1111-1111-1111-111111111111",
     spaceId: DEFAULT_SPACE_ID,
     name: "sample.png",
     originalContentType: "image/png",
-    status: "active",
+    status: objectStatus,
     metadata: {},
     createdAt: "2026-12-29T10:00:00Z",
     updatedAt: "2026-12-29T10:00:00Z",
@@ -124,12 +132,130 @@ test("validateUploadFile rejects empty, oversized, and unsupported files", () =>
   assert.match(validateUploadFile({ name: "doc.pdf", type: "", size: 100 }) ?? "", /対応していない/);
 });
 
-test("hasActiveConversions detects pending and processing types only", () => {
+test("isObjectInProgress and hasActiveConversions handle quarantined, rejected, deleted, and active objects", () => {
   assert.equal(hasActiveConversions([]), false);
   assert.equal(hasActiveConversions([sampleObject(["ready", "ready"])]), false);
   assert.equal(hasActiveConversions([sampleObject(["ready", "failed"])]), false);
   assert.equal(hasActiveConversions([sampleObject(["ready", "pending"])]), true);
   assert.equal(hasActiveConversions([sampleObject(["ready", "processing"])]), true);
+  assert.equal(isObjectInProgress(sampleObject(["pending", "pending"], "quarantined")), true);
+  assert.equal(isObjectInProgress(sampleObject(["ready", "ready"], "quarantined")), true);
+  assert.equal(isObjectInProgress(sampleObject(["pending", "pending"], "rejected")), false);
+  assert.equal(isObjectInProgress(sampleObject(["failed", "failed"], "rejected")), false);
+  assert.equal(isObjectInProgress(sampleObject(["pending", "pending"], "deleted")), false);
+  assert.equal(hasActiveConversions([sampleObject(["pending", "pending"], "rejected")]), false);
+  assert.equal(hasActiveConversions([sampleObject(["pending", "pending"], "quarantined")]), true);
+});
+
+test("resolveUploadMimeType resolves supported MIME types and falls back to filename extension", () => {
+  assert.equal(resolveUploadMimeType({ name: "photo.jpg", type: "image/jpeg" }), "image/jpeg");
+  assert.equal(resolveUploadMimeType({ name: "photo.png", type: "image/png; charset=binary" }), "image/png");
+  assert.equal(resolveUploadMimeType({ name: "photo.webp", type: "IMAGE/WEBP" }), "image/webp");
+  assert.equal(resolveUploadMimeType({ name: "fallback.JPG", type: "" }), "image/jpeg");
+  assert.equal(resolveUploadMimeType({ name: "fallback.jpeg", type: " " }), "image/jpeg");
+  assert.equal(resolveUploadMimeType({ name: "fallback.png", type: "" }), "image/png");
+  assert.equal(resolveUploadMimeType({ name: "fallback.webp", type: "" }), "image/webp");
+  assert.equal(resolveUploadMimeType({ name: "anim.gif", type: "image/gif" }), null);
+  assert.equal(resolveUploadMimeType({ name: "doc.pdf", type: "" }), null);
+  assert.equal(resolveUploadMimeType({ name: "renamed.png", type: "text/html" }), null);
+});
+
+test("validateCreateUploadSessionPayload validates filename, contentType, and sizeBytes", () => {
+  assert.deepEqual(
+    validateCreateUploadSessionPayload({
+      filename: "  photo.png  ",
+      contentType: "  image/png  ",
+      sizeBytes: 124560,
+    }),
+    {
+      data: {
+        filename: "photo.png",
+        contentType: "image/png",
+        sizeBytes: 124560,
+      },
+      error: null,
+      status: 400,
+    },
+  );
+
+  // Preserve unsupported MIME so Ingestion API returns 415.
+  const unsupportedMime = validateCreateUploadSessionPayload({
+    filename: "evil.html",
+    contentType: "text/html",
+    sizeBytes: 64,
+  });
+  assert.equal(unsupportedMime.data?.contentType, "text/html");
+
+  const oversized = validateCreateUploadSessionPayload({
+    filename: "huge.png",
+    contentType: "image/png",
+    sizeBytes: MAX_UPLOAD_SIZE_BYTES + 1,
+  });
+  assert.equal(oversized.data, null);
+  assert.equal(oversized.status, 413);
+
+  const invalidCases: unknown[] = [
+    null,
+    [],
+    { filename: "", contentType: "image/png", sizeBytes: 10 },
+    { filename: "bad\n.png", contentType: "image/png", sizeBytes: 10 },
+    { filename: "a.png", contentType: "   ", sizeBytes: 10 },
+    { filename: "a.png", contentType: "image/png\r\n", sizeBytes: 10 },
+    { filename: "a.png", contentType: "image/png", sizeBytes: 0 },
+    { filename: "a.png", contentType: "image/png", sizeBytes: -5 },
+    { filename: "a.png", contentType: "image/png", sizeBytes: 12.5 },
+    { filename: "a.png", contentType: "image/png", sizeBytes: "100" },
+  ];
+  for (const payload of invalidCases) {
+    const result = validateCreateUploadSessionPayload(payload);
+    assert.equal(result.data, null, `Expected invalid for payload=${JSON.stringify(payload)}`);
+    assert.equal(result.status, 400);
+  }
+});
+
+test("parseCreateUploadSessionResponse validates quarantined signed PUT response contract", () => {
+  const valid = {
+    objectId: "11111111-1111-1111-1111-111111111111",
+    originalJobId: "22222222-2222-2222-2222-222222222222",
+    thumbnailJobId: "33333333-3333-3333-3333-333333333333",
+    status: "quarantined",
+    objectKey: `${DEFAULT_SPACE_ID}/11111111-1111-1111-1111-111111111111/original/22222222-2222-2222-2222-222222222222/photo.png`,
+    upload: {
+      method: "PUT",
+      url: "http://localhost:4443/cosm-quarantine-local/key?X-Goog-Algorithm=GOOG4-RSA-SHA256",
+      expiresAt: "2026-12-30T11:00:00Z",
+      requiredHeaders: {
+        "Content-Type": "image/png",
+        "X-Goog-Content-Length-Range": "124560,124560",
+      },
+    },
+  };
+  assert.deepEqual(parseCreateUploadSessionResponse(valid), valid);
+  assert.equal(parseCreateUploadSessionResponse(null), null);
+  assert.equal(parseCreateUploadSessionResponse({ ...valid, status: "active" }), null);
+  assert.equal(parseCreateUploadSessionResponse({ ...valid, objectId: "bad-uuid" }), null);
+  assert.equal(
+    parseCreateUploadSessionResponse({ ...valid, upload: { ...valid.upload, method: "POST" } }),
+    null,
+  );
+  assert.equal(
+    parseCreateUploadSessionResponse({ ...valid, upload: { ...valid.upload, url: "ftp://bad" } }),
+    null,
+  );
+  assert.equal(
+    parseCreateUploadSessionResponse({
+      ...valid,
+      upload: { ...valid.upload, requiredHeaders: { "X-Custom": "1" } },
+    }),
+    null,
+  );
+  assert.equal(
+    parseCreateUploadSessionResponse({
+      ...valid,
+      upload: { ...valid.upload, requiredHeaders: { "Content-Type": 123 } },
+    }),
+    null,
+  );
 });
 
 test("buildDistributionMediaPath encodes segments and optional cache key", () => {

@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -38,12 +37,16 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 import xyz.walk8243.cosm.ingestion.domain.CosmObject;
+import xyz.walk8243.cosm.ingestion.domain.CreateUploadSessionRequest;
+import xyz.walk8243.cosm.ingestion.domain.CreateUploadSessionResponse;
 import xyz.walk8243.cosm.ingestion.domain.OutboxEvent;
 import xyz.walk8243.cosm.ingestion.pubsub.OutboxCleanupScheduler;
 import xyz.walk8243.cosm.ingestion.pubsub.OutboxRelayPoller;
+import xyz.walk8243.cosm.ingestion.pubsub.ScanResultMessage;
 import xyz.walk8243.cosm.ingestion.repository.CosmObjectRepository;
 import xyz.walk8243.cosm.ingestion.service.ObjectIngestionService;
 import xyz.walk8243.cosm.ingestion.service.OutboxRelayService;
+import xyz.walk8243.cosm.ingestion.service.VirusScanResultService;
 
 @Testcontainers
 @SpringBootTest(
@@ -89,6 +92,9 @@ class OutboxIntegrationTest {
 	private ObjectIngestionService ingestionService;
 
 	@Autowired
+	private VirusScanResultService virusScanResultService;
+
+	@Autowired
 	private OutboxRelayPoller outboxRelayPoller;
 
 	@Autowired
@@ -128,9 +134,31 @@ class OutboxIntegrationTest {
 		PUBLISH_ATTEMPTS.set(0);
 	}
 
+	private CosmObject createCleanScannedObject(String filename) {
+		CreateUploadSessionResponse session = ingestionService.createUploadSession(
+				DEFAULT_SPACE_ID,
+				new CreateUploadSessionRequest(filename, "image/png", (long) MINIMAL_PNG.length)
+		);
+		virusScanResultService.applyScanResult(new ScanResultMessage(
+				session.originalJobId(),
+				DEFAULT_SPACE_ID,
+				session.objectId(),
+				"cosm-verified-local",
+				session.objectKey(),
+				"clean",
+				"image/png",
+				(long) MINIMAL_PNG.length,
+				null,
+				null,
+				null,
+				Instant.now()
+		));
+		return ingestionService.getObject(DEFAULT_SPACE_ID, session.objectId());
+	}
+
 	@Test
 	void publishesRawJsonWithoutDoubleEncodingAndForwardsAttributes() {
-		CosmObject created = ingestionService.uploadImage(DEFAULT_SPACE_ID, "happy.png", MINIMAL_PNG);
+		CosmObject created = createCleanScannedObject("happy.png");
 		UUID thumbnailJobId = findJobId(created, "thumbnail_png");
 
 		OutboxRow before = findOutboxByJobId(thumbnailJobId);
@@ -170,7 +198,7 @@ class OutboxIntegrationTest {
 
 	@Test
 	void retriesWithExponentialBackoffAndRecoversWhenPubSubReturns() {
-		CosmObject created = ingestionService.uploadImage(DEFAULT_SPACE_ID, "retry.png", MINIMAL_PNG);
+		CosmObject created = createCleanScannedObject("retry.png");
 		UUID thumbnailJobId = findJobId(created, "thumbnail_png");
 		Instant t0 = findOutboxByJobId(thumbnailJobId).nextAttemptAt().plusSeconds(1);
 
@@ -208,10 +236,10 @@ class OutboxIntegrationTest {
 
 	@Test
 	void marksOutboxAndPendingObjectTypeFailedAtMaxAttemptsWithoutOverwritingReady() {
-		CosmObject pendingObj = ingestionService.uploadImage(DEFAULT_SPACE_ID, "exhaust.png", MINIMAL_PNG);
+		CosmObject pendingObj = createCleanScannedObject("exhaust.png");
 		UUID pendingJobId = findJobId(pendingObj, "thumbnail_png");
 
-		CosmObject readyObj = ingestionService.uploadImage(DEFAULT_SPACE_ID, "already-ready.png", MINIMAL_PNG);
+		CosmObject readyObj = createCleanScannedObject("already-ready.png");
 		UUID readyJobId = findJobId(readyObj, "thumbnail_png");
 		objectRepository.markTypeReady(
 				readyJobId, "cosm-verified-local", "s/o/thumbnail_png/j/thumbnail.png",
@@ -258,7 +286,7 @@ class OutboxIntegrationTest {
 
 	@Test
 	void reclaimsExpiredLeaseProtectsWithFencingAndFinalizesFinalAttemptCrashWithoutRepublish() {
-		CosmObject created = ingestionService.uploadImage(DEFAULT_SPACE_ID, "lease.png", MINIMAL_PNG);
+		CosmObject created = createCleanScannedObject("lease.png");
 		UUID jobId = findJobId(created, "thumbnail_png");
 		Instant t0 = Instant.now().plusSeconds(1);
 
@@ -311,7 +339,7 @@ class OutboxIntegrationTest {
 	@Test
 	void detachesJobIdOnUpdateAndDeleteAndCleansUpOnlyExpiredPublishedRows() {
 		// 1. ON UPDATE SET NULL prevents stale outbox rows from failing a re-conversion job (#43).
-		CosmObject reconverted = ingestionService.uploadImage(DEFAULT_SPACE_ID, "reconvert.png", MINIMAL_PNG);
+		CosmObject reconverted = createCleanScannedObject("reconvert.png");
 		UUID oldJobId = findJobId(reconverted, "thumbnail_png");
 		UUID oldOutboxId = findOutboxByJobId(oldJobId).id();
 		UUID newJobId = UUID.randomUUID();
@@ -340,9 +368,9 @@ class OutboxIntegrationTest {
 
 		// 3. CTE cleanup removes only expired published rows and preserves recent published, failed, and pending rows.
 		FAIL_PUBLISH.set(false);
-		CosmObject expiredPublishedObj = ingestionService.uploadImage(DEFAULT_SPACE_ID, "old-pub.png", MINIMAL_PNG);
-		CosmObject freshPublishedObj = ingestionService.uploadImage(DEFAULT_SPACE_ID, "new-pub.png", MINIMAL_PNG);
-		CosmObject pendingObj = ingestionService.uploadImage(DEFAULT_SPACE_ID, "keep-pending.png", MINIMAL_PNG);
+		CosmObject expiredPublishedObj = createCleanScannedObject("old-pub.png");
+		CosmObject freshPublishedObj = createCleanScannedObject("new-pub.png");
+		CosmObject pendingObj = createCleanScannedObject("keep-pending.png");
 		UUID expiredPubOutboxId = findOutboxByJobId(findJobId(expiredPublishedObj, "thumbnail_png")).id();
 		UUID freshPubOutboxId = findOutboxByJobId(findJobId(freshPublishedObj, "thumbnail_png")).id();
 		UUID pendingOutboxId = findOutboxByJobId(findJobId(pendingObj, "thumbnail_png")).id();
@@ -459,16 +487,6 @@ class OutboxIntegrationTest {
 	private static HttpServer startFakeGcpServer() {
 		try {
 			HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-			server.createContext("/upload/storage/v1/b/", exchange -> {
-				String name = extractQueryParam(exchange.getRequestURI().getRawQuery(), "name");
-				exchange.getRequestBody().readAllBytes();
-				sendJson(exchange, 200, "{\"name\":\"" + name + "\"}");
-			});
-			server.createContext("/storage/v1/b/", exchange -> {
-				exchange.getRequestBody().readAllBytes();
-				exchange.sendResponseHeaders(204, -1);
-				exchange.close();
-			});
 			server.createContext("/v1/projects/cosm-local/topics/cosm-conversion-jobs:publish", exchange -> {
 				PUBLISH_ATTEMPTS.incrementAndGet();
 				byte[] body = exchange.getRequestBody().readAllBytes();
@@ -488,19 +506,6 @@ class OutboxIntegrationTest {
 		catch (IOException ex) {
 			throw new IllegalStateException("Failed to start fake GCP server", ex);
 		}
-	}
-
-	private static String extractQueryParam(String rawQuery, String key) {
-		if (rawQuery == null) {
-			return "";
-		}
-		for (String part : rawQuery.split("&")) {
-			String[] kv = part.split("=", 2);
-			if (kv.length == 2 && key.equals(kv[0])) {
-				return URLDecoder.decode(kv[1], StandardCharsets.UTF_8);
-			}
-		}
-		return "";
 	}
 
 	private static void sendJson(com.sun.net.httpserver.HttpExchange exchange, int status, String json)

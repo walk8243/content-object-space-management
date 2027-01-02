@@ -1,6 +1,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+Add-Type -AssemblyName System.Net.Http
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ComposeFile = [System.IO.Path]::GetFullPath((Join-Path $ScriptDir '..\compose.yaml'))
 
@@ -18,48 +20,50 @@ $WaitTimeoutSeconds = if ($env:E2E_WAIT_TIMEOUT_SECONDS) { [int]$env:E2E_WAIT_TI
 $NoBuild = ($env:E2E_NO_BUILD -eq '1')
 
 $DefaultSpaceId = '00000000-0000-0000-0000-000000000001'
+$QuarantineBucket = 'cosm-quarantine-local'
+$VerifiedBucket = 'cosm-verified-local'
 # Solid RGB 640x480 PNG (1587 bytes, zlib level 9) embedded so no external image tool is required.
 $SamplePngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAoAAAAHgCAIAAAC6s0uzAAAF+klEQVR42u3VMQ0AAAgEsZeDRCQiCxewNKmCWy7VAwAciwQAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAqAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABqwAABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAGDAAYMAAYMABgwABgwACAAQOAAQMABgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAGDAAYMAAYMABgwABgwACAAQOAAQMABgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAGDAAYMAAYMABgwABgwACAAQOAAQMABgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYsAQAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMAAYsAoAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAqAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA8C/BeFp4trnM94UAAAAAElFTkSuQmCC'
 
 # Pin canonical defaults so local infra/local/.env customizations cannot affect E2E assertions.
 $E2eEnv = [ordered]@{
-    POSTGRES_PORT                         = $PostgresPort
-    GCS_PORT                              = $GcsPort
-    PUBSUB_PORT                           = $PubSubPort
-    CLAMD_PORT                            = $ClamdPort
-    INGESTION_API_PORT                    = $IngestionApiPort
-    CONVERSION_WORKER_PORT                = $ConversionWorkerPort
-    DISTRIBUTION_SERVICE_PORT             = $DistributionServicePort
-    VIRUS_SCAN_WORKER_PORT                = $VirusScanWorkerPort
-    WEB_PORT                              = $WebPort
-    INIT_WAIT_TIMEOUT_SECONDS             = "$WaitTimeoutSeconds"
-    POSTGRES_DB                           = 'cosm'
-    POSTGRES_USER                         = 'cosm'
-    POSTGRES_PASSWORD                     = 'cosm_local_dev'
-    GCP_PROJECT_ID                        = 'cosm-local'
-    GCS_PUBLIC_BASE_URL                   = "http://localhost:$GcsPort"
-    GCS_PUBLIC_HOST                       = "localhost:$GcsPort"
-    GCS_BUCKET_QUARANTINE                 = 'cosm-quarantine-local'
-    GCS_BUCKET_VERIFIED                   = 'cosm-verified-local'
-    CLAMAV_NO_FRESHCLAMD                  = 'true'
-    CLAMD_STREAM_MAX_LENGTH               = '25M'
-    PUBSUB_TOPIC_CONVERSION_JOBS          = 'cosm-conversion-jobs'
-    PUBSUB_SUBSCRIPTION_CONVERSION_JOBS   = 'cosm-conversion-jobs-worker'
-    PUBSUB_TOPIC_CONVERSION_JOBS_DLQ      = 'cosm-conversion-jobs-dlq'
-    PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ = 'cosm-conversion-jobs-dlq-ingestion'
-    PUBSUB_JOBS_ACK_DEADLINE_SECONDS      = '60'
-    PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS     = '5'
-    PUBSUB_TOPIC_CONVERSION_RESULTS       = 'cosm-conversion-results'
-    PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS = 'cosm-conversion-results-ingestion'
-    PUBSUB_TOPIC_QUARANTINE_EVENTS        = 'cosm-quarantine-events'
-    PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS = 'cosm-quarantine-events-worker'
-    PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ    = 'cosm-quarantine-events-dlq'
-    PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ = 'cosm-quarantine-events-dlq-ingestion'
-    PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS = '60'
-    PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS = '5'
-    PUBSUB_TOPIC_SCAN_RESULTS             = 'cosm-scan-results'
-    PUBSUB_SUBSCRIPTION_SCAN_RESULTS      = 'cosm-scan-results-ingestion'
-    COSM_DEFAULT_SPACE_ID                 = $DefaultSpaceId
+    POSTGRES_PORT                              = $PostgresPort
+    GCS_PORT                                   = $GcsPort
+    PUBSUB_PORT                                = $PubSubPort
+    CLAMD_PORT                                 = $ClamdPort
+    INGESTION_API_PORT                         = $IngestionApiPort
+    CONVERSION_WORKER_PORT                     = $ConversionWorkerPort
+    DISTRIBUTION_SERVICE_PORT                  = $DistributionServicePort
+    VIRUS_SCAN_WORKER_PORT                     = $VirusScanWorkerPort
+    WEB_PORT                                   = $WebPort
+    INIT_WAIT_TIMEOUT_SECONDS                  = "$WaitTimeoutSeconds"
+    POSTGRES_DB                                = 'cosm'
+    POSTGRES_USER                              = 'cosm'
+    POSTGRES_PASSWORD                          = 'cosm_local_dev'
+    GCP_PROJECT_ID                             = 'cosm-local'
+    GCS_PUBLIC_BASE_URL                        = "http://localhost:$GcsPort"
+    GCS_PUBLIC_HOST                            = "localhost:$GcsPort"
+    GCS_BUCKET_QUARANTINE                      = $QuarantineBucket
+    GCS_BUCKET_VERIFIED                        = $VerifiedBucket
+    CLAMAV_NO_FRESHCLAMD                       = 'true'
+    CLAMD_STREAM_MAX_LENGTH                    = '25M'
+    PUBSUB_TOPIC_CONVERSION_JOBS               = 'cosm-conversion-jobs'
+    PUBSUB_SUBSCRIPTION_CONVERSION_JOBS        = 'cosm-conversion-jobs-worker'
+    PUBSUB_TOPIC_CONVERSION_JOBS_DLQ           = 'cosm-conversion-jobs-dlq'
+    PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ    = 'cosm-conversion-jobs-dlq-ingestion'
+    PUBSUB_JOBS_ACK_DEADLINE_SECONDS           = '60'
+    PUBSUB_JOBS_MAX_DELIVERY_ATTEMPTS          = '5'
+    PUBSUB_TOPIC_CONVERSION_RESULTS            = 'cosm-conversion-results'
+    PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS     = 'cosm-conversion-results-ingestion'
+    PUBSUB_TOPIC_QUARANTINE_EVENTS             = 'cosm-quarantine-events'
+    PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS      = 'cosm-quarantine-events-worker'
+    PUBSUB_TOPIC_QUARANTINE_EVENTS_DLQ         = 'cosm-quarantine-events-dlq'
+    PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ  = 'cosm-quarantine-events-dlq-ingestion'
+    PUBSUB_QUARANTINE_ACK_DEADLINE_SECONDS     = '60'
+    PUBSUB_QUARANTINE_MAX_DELIVERY_ATTEMPTS    = '5'
+    PUBSUB_TOPIC_SCAN_RESULTS                  = 'cosm-scan-results'
+    PUBSUB_SUBSCRIPTION_SCAN_RESULTS           = 'cosm-scan-results-ingestion'
+    COSM_DEFAULT_SPACE_ID                      = $DefaultSpaceId
 }
 
 $SavedEnv = @{}
@@ -111,6 +115,58 @@ function Invoke-Compose {
     return Invoke-Docker -Arguments $fullArgs -AllowFailure:$AllowFailure -MergeStderr:$MergeStderr
 }
 
+function New-DynamicEicarBytes {
+    # Dynamically assemble the 68-byte EICAR test payload in memory without plain literals
+    # or writing any temporary file to disk (prevents Windows Defender false positives).
+    $parts = @(
+        'X5O!P%@AP[4\PZX54(P^)7CC)7}',
+        ([char]36 + 'EICAR'),
+        '-STANDARD-ANTIVIRUS-TEST-FILE!',
+        ([char]36 + 'H+H*')
+    )
+    $bytes = [System.Text.Encoding]::ASCII.GetBytes(($parts -join ''))
+    if ($bytes.Length -ne 68) {
+        throw "Dynamic EICAR payload length mismatch: expected 68, got $($bytes.Length)."
+    }
+    return ,$bytes
+}
+
+function Invoke-DirectSignedPut {
+    param(
+        [string]$Url,
+        [object]$RequiredHeaders,
+        [byte[]]$Bytes
+    )
+    $client = [System.Net.Http.HttpClient]::new()
+    $client.Timeout = [System.TimeSpan]::FromSeconds(30)
+    $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Put, $Url)
+    $content = [System.Net.Http.ByteArrayContent]::new($Bytes)
+    $contentTypeSet = $false
+    foreach ($prop in $RequiredHeaders.PSObject.Properties) {
+        if ($prop.Name -ieq 'Content-Type') {
+            $content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse([string]$prop.Value)
+            $contentTypeSet = $true
+        } else {
+            [void]$req.Headers.TryAddWithoutValidation($prop.Name, [string]$prop.Value)
+        }
+    }
+    if (-not $contentTypeSet) {
+        throw 'Signed PUT requiredHeaders missing Content-Type.'
+    }
+    $req.Content = $content
+    try {
+        $resp = $client.SendAsync($req).GetAwaiter().GetResult()
+        try {
+            return [int]$resp.StatusCode
+        } finally {
+            $resp.Dispose()
+        }
+    } finally {
+        $req.Dispose()
+        $client.Dispose()
+    }
+}
+
 function Assert-PngDimensions {
     param(
         [string]$Path,
@@ -135,6 +191,15 @@ function Assert-PngDimensions {
         throw "PNG verification failed for '$Path': expected ${ExpectedWidth}x${ExpectedHeight}, got ${w}x${h}."
     }
     Write-Log "Verified PNG '$Path' dimensions: ${w}x${h}."
+}
+
+function Get-GcsObjectHttpStatus {
+    param(
+        [string]$Bucket,
+        [string]$ObjectKey
+    )
+    $encodedKey = $ObjectKey.Replace('/', '%2F')
+    return [string](& curl.exe -sS --connect-timeout 5 --max-time 10 -o NUL -w '%{http_code}' "http://localhost:${GcsPort}/storage/v1/b/${Bucket}/o/${encodedKey}")
 }
 
 function Wait-ForHealthy {
@@ -197,6 +262,33 @@ function Wait-ForInitExit {
     }
 }
 
+function New-UploadSession {
+    param(
+        [string]$Filename,
+        [string]$ContentType,
+        [int]$SizeBytes
+    )
+    $payload = (@{ filename = $Filename; contentType = $ContentType; sizeBytes = $SizeBytes } | ConvertTo-Json -Compress)
+    $client = [System.Net.Http.HttpClient]::new()
+    $client.Timeout = [System.TimeSpan]::FromSeconds(15)
+    $content = [System.Net.Http.StringContent]::new($payload, [System.Text.Encoding]::UTF8, 'application/json')
+    try {
+        $resp = $client.PostAsync("http://localhost:${WebPort}/api/spaces/${DefaultSpaceId}/objects/upload-sessions", $content).GetAwaiter().GetResult()
+        try {
+            $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            if ([int]$resp.StatusCode -ne 201) {
+                throw "Upload session creation failed with HTTP $([int]$resp.StatusCode): $body"
+            }
+            return ($body | ConvertFrom-Json)
+        } finally {
+            $resp.Dispose()
+        }
+    } finally {
+        $content.Dispose()
+        $client.Dispose()
+    }
+}
+
 try {
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         throw "Required command 'docker' is not available on PATH."
@@ -217,15 +309,15 @@ try {
 
     Write-Log "Project: $ProjectName (pg=$PostgresPort, gcs=$GcsPort, pubsub=$PubSubPort, clamd=$ClamdPort, ing=$IngestionApiPort, worker=$ConversionWorkerPort, dist=$DistributionServicePort, scan=$VirusScanWorkerPort, web=$WebPort)"
 
-    Write-Log '1/9 Checking Docker Compose configuration (--profile app)...'
+    Write-Log '1/11 Checking Docker Compose configuration (--profile app)...'
     [void](Invoke-Compose -Arguments @('config', '-q') -MergeStderr)
 
-    Write-Log '2/9 Starting isolated full E2E Compose stack...'
+    Write-Log '2/11 Starting isolated full 5-service + ClamAV E2E Compose stack...'
     $StackStarted = $true
     $upArgs = if ($NoBuild) { @('up', '-d', '--no-build') } else { @('up', '-d', '--build') }
     [void](Invoke-Compose -Arguments $upArgs -MergeStderr)
 
-    Write-Log '3/9 Waiting for all infra and app services to become healthy...'
+    Write-Log '3/11 Waiting for all infra and app services to become healthy...'
     Wait-ForHealthy -Service 'postgres'
     Wait-ForHealthy -Service 'pubsub-emulator'
     Wait-ForHealthy -Service 'clamav'
@@ -236,7 +328,7 @@ try {
     Wait-ForHealthy -Service 'distribution-service'
     Wait-ForHealthy -Service 'web'
 
-    Write-Log '4/9 Checking host-published health endpoints and Web UI root page...'
+    Write-Log '4/11 Checking host-published health endpoints and Web UI root page...'
     $ingHealth = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${IngestionApiPort}/actuator/health"
     if ($ingHealth -notmatch '"status"\s*:\s*"UP"') { throw "Ingestion API health check did not return UP: $ingHealth" }
     $workerHealth = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${ConversionWorkerPort}/health"
@@ -257,97 +349,179 @@ try {
     }
     Write-Log 'Verified all health endpoints and Web UI root page.'
 
-    Write-Log '5/9 Verifying Distribution Service rejects non-read method (POST -> 405)...'
+    Write-Log '5/11 Verifying read-only guard and removal of legacy multipart endpoints (405)...'
     $postStatus = & curl.exe -sS --connect-timeout 5 --max-time 10 -o NUL -w '%{http_code}' -X POST "http://localhost:${DistributionServicePort}/api/v1/spaces/${DefaultSpaceId}/objects/${DefaultSpaceId}/types/original"
     if ($postStatus -ne '405') { throw "Distribution Service POST returned HTTP $postStatus (expected 405)." }
-    Write-Log 'Verified Distribution Service returned 405 Method Not Allowed for POST.'
+    $legacyIngStatus = & curl.exe -sS --connect-timeout 5 --max-time 10 -o NUL -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "http://localhost:${IngestionApiPort}/api/v1/spaces/${DefaultSpaceId}/objects"
+    if ($legacyIngStatus -ne '405') { throw "Legacy Ingestion API POST /objects returned HTTP $legacyIngStatus (expected 405)." }
+    $legacyWebStatus = & curl.exe -sS --connect-timeout 5 --max-time 10 -o NUL -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "http://localhost:${WebPort}/api/spaces/${DefaultSpaceId}/objects"
+    if ($legacyWebStatus -ne '405') { throw "Legacy Web UI POST /objects returned HTTP $legacyWebStatus (expected 405)." }
+    Write-Log 'Verified Distribution Service and legacy multipart POST endpoints return 405.'
 
-    Write-Log '6/9 Uploading 640x480 PNG fixture via Web UI Route Handler...'
+    Write-Log '6/11 [Clean] Creating upload session via Web UI BFF and uploading 640x480 PNG directly to Quarantine...'
+    $pngBytes = [System.Convert]::FromBase64String($SamplePngB64)
+    if ($pngBytes.Length -ne 1587) {
+        throw "Embedded PNG fixture size mismatch: expected 1587 bytes, got $($pngBytes.Length)."
+    }
     $samplePng = Join-Path $TmpDir 'sample-640x480.png'
-    [System.IO.File]::WriteAllBytes($samplePng, [System.Convert]::FromBase64String($SamplePngB64))
+    [System.IO.File]::WriteAllBytes($samplePng, $pngBytes)
     Assert-PngDimensions -Path $samplePng -ExpectedWidth 640 -ExpectedHeight 480
 
-    $uploadBodyPath = Join-Path $TmpDir 'upload.json'
-    $uploadStatus = & curl.exe -sS --connect-timeout 5 --max-time 30 -o $uploadBodyPath -w '%{http_code}' `
-        -X POST "http://localhost:${WebPort}/api/spaces/${DefaultSpaceId}/objects" `
-        -F "file=@${samplePng};type=image/png"
-    $uploadBody = [System.IO.File]::ReadAllText($uploadBodyPath, [System.Text.Encoding]::UTF8)
-    if ($uploadStatus -ne '201') {
-        throw "Upload via Web UI returned HTTP $uploadStatus (expected 201): $uploadBody"
+    $cleanSession = New-UploadSession -Filename 'sample-640x480.png' -ContentType 'image/png' -SizeBytes $pngBytes.Length
+    $cleanObjId = [string]$cleanSession.objectId
+    $cleanKey = [string]$cleanSession.objectKey
+    $cleanPutUrl = [string]$cleanSession.upload.url
+    if ([string]$cleanSession.status -ne 'quarantined') {
+        throw "Expected initial status='quarantined', got '$($cleanSession.status)'."
     }
-    $created = $uploadBody | ConvertFrom-Json
-    $objectId = [string]$created.id
-    if (-not $objectId) { throw "Failed to extract objectId from upload response: $uploadBody" }
-    Write-Log "Uploaded objectId=$objectId (HTTP 201)."
+    if (-not $cleanPutUrl.StartsWith("http://localhost:${GcsPort}/${QuarantineBucket}/")) {
+        throw "Signed PUT URL did not target local Quarantine bucket: $cleanPutUrl"
+    }
 
-    Write-Log '7/9 Polling Ingestion API until thumbnail_png reaches ready...'
-    $thumbStatus = 'pending'
-    $elapsed = 0
+    $preScanDist = & curl.exe -sS --connect-timeout 5 --max-time 10 -o NUL -w '%{http_code}' "http://localhost:${DistributionServicePort}/api/v1/spaces/${DefaultSpaceId}/objects/${cleanObjId}/types/original"
+    if ($preScanDist -ne '404') { throw "Quarantined object must not be served by Distribution Service (got HTTP $preScanDist)." }
+
+    $corsStatus = & curl.exe -sS --connect-timeout 5 --max-time 10 -o NUL -w '%{http_code}' -X OPTIONS `
+        -H "Origin: http://localhost:${WebPort}" `
+        -H 'Access-Control-Request-Method: PUT' `
+        -H 'Access-Control-Request-Headers: Content-Type,X-Goog-Content-Length-Range,X-Goog-Meta-Cosm-Object-Id,X-Goog-Meta-Cosm-Job-Id' `
+        $cleanPutUrl
+    if ($corsStatus -notin @('200', '204')) { throw "CORS preflight OPTIONS returned HTTP $corsStatus." }
+
+    $cleanPutStatus = Invoke-DirectSignedPut -Url $cleanPutUrl -RequiredHeaders $cleanSession.upload.requiredHeaders -Bytes $pngBytes
+    if ($cleanPutStatus -notin @(200, 201)) { throw "Direct PUT of Clean PNG failed with HTTP $cleanPutStatus." }
+    Write-Log "[Clean] Direct PUT succeeded for objectId=$cleanObjId ($($pngBytes.Length) bytes)."
+
+    Write-Log '7/11 [Clean] Polling Ingestion API until active / original=ready / thumbnail_png=ready...'
     $pollTimeout = 60
+    $elapsed = 0
+    $detail = $null
+    $origStatus = 'pending'
+    $thumbStatus = 'pending'
     while ($elapsed -lt $pollTimeout) {
-        $detailJson = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${IngestionApiPort}/api/v1/spaces/${DefaultSpaceId}/objects/${objectId}"
+        $detailJson = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${IngestionApiPort}/api/v1/spaces/${DefaultSpaceId}/objects/${cleanObjId}"
         $detail = ($detailJson -join "`n") | ConvertFrom-Json
+        $orig = $detail.types | Where-Object { $_.typeName -eq 'original' } | Select-Object -First 1
         $thumb = $detail.types | Where-Object { $_.typeName -eq 'thumbnail_png' } | Select-Object -First 1
+        $origStatus = if ($orig) { [string]$orig.status } else { '' }
         $thumbStatus = if ($thumb) { [string]$thumb.status } else { '' }
-        if ($thumbStatus -eq 'ready') { break }
-        if ($thumbStatus -eq 'failed') {
-            throw "thumbnail_png conversion entered failed state: $($thumb.errorMessage)"
+        if ($detail.status -eq 'active' -and $origStatus -eq 'ready' -and $thumbStatus -eq 'ready') { break }
+        if ($detail.status -eq 'rejected' -or $origStatus -eq 'failed' -or $thumbStatus -eq 'failed') {
+            throw "Clean PNG entered failed/rejected state (obj=$($detail.status), orig=$origStatus, thumb=$thumbStatus)."
         }
         Start-Sleep -Seconds 1
         $elapsed++
     }
-    if ($thumbStatus -ne 'ready') {
-        throw "Timed out waiting for thumbnail_png=ready (last status='$thumbStatus')."
+    if (-not $detail -or $detail.status -ne 'active' -or $origStatus -ne 'ready' -or $thumbStatus -ne 'ready') {
+        throw "Timed out waiting for Clean PNG active/ready (orig=$origStatus, thumb=$thumbStatus)."
     }
-    Write-Log "Ingestion API reported thumbnail_png=ready (${elapsed}s)."
+    Write-Log "[Clean] Ingestion API reported active / original=ready / thumbnail_png=ready (${elapsed}s)."
 
+    $qCleanCode = Get-GcsObjectHttpStatus -Bucket $QuarantineBucket -ObjectKey $cleanKey
+    $vCleanCode = Get-GcsObjectHttpStatus -Bucket $VerifiedBucket -ObjectKey $cleanKey
+    if ($qCleanCode -ne '404') { throw "Clean object must be deleted from Quarantine (got HTTP $qCleanCode)." }
+    if ($vCleanCode -ne '200') { throw "Clean object must exist in Verified (got HTTP $vCleanCode)." }
+    Write-Log '[Clean] Verified Quarantine deleted (404) and Verified present (200).'
+
+    Write-Log '8/11 [Clean] Verifying Web UI list, Distribution Service (200), and Web media proxy PNG dimensions...'
     $webListJson = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${WebPort}/api/spaces/${DefaultSpaceId}/objects"
     $webList = ($webListJson -join "`n") | ConvertFrom-Json
-    $webItem = $webList | Where-Object { $_.id -eq $objectId } | Select-Object -First 1
+    $webItem = $webList | Where-Object { $_.id -eq $cleanObjId } | Select-Object -First 1
     $webThumb = if ($webItem) { $webItem.types | Where-Object { $_.typeName -eq 'thumbnail_png' } | Select-Object -First 1 } else { $null }
     if (-not $webThumb -or $webThumb.status -ne 'ready') {
-        throw "Web UI objects list did not report thumbnail_png=ready for objectId=$objectId."
+        throw "Web UI objects list did not report thumbnail_png=ready for objectId=$cleanObjId."
     }
-    Write-Log 'Verified Web UI objects proxy also reports thumbnail_png=ready.'
 
-    Write-Log '8/9 Verifying original (640x480) and thumbnail_png (320x240) from Distribution Service...'
     $distOrig = Join-Path $TmpDir 'dist-original.png'
     $distOrigHdr = Join-Path $TmpDir 'dist-original.hdr'
     $distThumb = Join-Path $TmpDir 'dist-thumbnail.png'
     $distThumbHdr = Join-Path $TmpDir 'dist-thumbnail.hdr'
 
-    $code = & curl.exe -sS --connect-timeout 5 --max-time 15 -o $distOrig -D $distOrigHdr -w '%{http_code}' `
-        "http://localhost:${DistributionServicePort}/api/v1/spaces/${DefaultSpaceId}/objects/${objectId}/types/original"
+    $code = & curl.exe -sS --connect-timeout 5 --max-time 15 -o $distOrig -D $distOrigHdr -w '%{http_code}' "http://localhost:${DistributionServicePort}/api/v1/spaces/${DefaultSpaceId}/objects/${cleanObjId}/types/original"
     if ($code -ne '200') { throw "Distribution Service original returned HTTP $code (expected 200)." }
-    if ((Get-Content -Raw $distOrigHdr) -notmatch '(?im)^content-type:\s*image/png') {
-        throw 'Distribution Service original Content-Type is not image/png.'
-    }
+    if ((Get-Content -Raw $distOrigHdr) -notmatch '(?im)^content-type:\s*image/png') { throw 'Distribution Service original Content-Type is not image/png.' }
     Assert-PngDimensions -Path $distOrig -ExpectedWidth 640 -ExpectedHeight 480
 
-    $code = & curl.exe -sS --connect-timeout 5 --max-time 15 -o $distThumb -D $distThumbHdr -w '%{http_code}' `
-        "http://localhost:${DistributionServicePort}/api/v1/spaces/${DefaultSpaceId}/objects/${objectId}/types/thumbnail_png"
+    $code = & curl.exe -sS --connect-timeout 5 --max-time 15 -o $distThumb -D $distThumbHdr -w '%{http_code}' "http://localhost:${DistributionServicePort}/api/v1/spaces/${DefaultSpaceId}/objects/${cleanObjId}/types/thumbnail_png"
     if ($code -ne '200') { throw "Distribution Service thumbnail_png returned HTTP $code (expected 200)." }
-    if ((Get-Content -Raw $distThumbHdr) -notmatch '(?im)^content-type:\s*image/png') {
-        throw 'Distribution Service thumbnail_png Content-Type is not image/png.'
-    }
+    if ((Get-Content -Raw $distThumbHdr) -notmatch '(?im)^content-type:\s*image/png') { throw 'Distribution Service thumbnail_png Content-Type is not image/png.' }
     Assert-PngDimensions -Path $distThumb -ExpectedWidth 320 -ExpectedHeight 240
 
-    Write-Log '9/9 Verifying original (640x480) and thumbnail_png (320x240) via Web UI media proxy...'
-    $webOrig = Join-Path $TmpDir 'web-original.png'
-    $webThumb = Join-Path $TmpDir 'web-thumbnail.png'
-
-    $code = & curl.exe -sS --connect-timeout 5 --max-time 15 -o $webThumb -w '%{http_code}' `
-        "http://localhost:${WebPort}/api/media/${DefaultSpaceId}/${objectId}/thumbnail_png"
+    $webOrigPath = Join-Path $TmpDir 'web-original.png'
+    $webThumbPath = Join-Path $TmpDir 'web-thumbnail.png'
+    $code = & curl.exe -sS --connect-timeout 5 --max-time 15 -o $webThumbPath -w '%{http_code}' "http://localhost:${WebPort}/api/media/${DefaultSpaceId}/${cleanObjId}/thumbnail_png"
     if ($code -ne '200') { throw "Web UI media proxy thumbnail_png returned HTTP $code (expected 200)." }
-    Assert-PngDimensions -Path $webThumb -ExpectedWidth 320 -ExpectedHeight 240
+    Assert-PngDimensions -Path $webThumbPath -ExpectedWidth 320 -ExpectedHeight 240
 
-    $code = & curl.exe -sS --connect-timeout 5 --max-time 15 -o $webOrig -w '%{http_code}' `
-        "http://localhost:${WebPort}/api/media/${DefaultSpaceId}/${objectId}/original"
+    $code = & curl.exe -sS --connect-timeout 5 --max-time 15 -o $webOrigPath -w '%{http_code}' "http://localhost:${WebPort}/api/media/${DefaultSpaceId}/${cleanObjId}/original"
     if ($code -ne '200') { throw "Web UI media proxy original returned HTTP $code (expected 200)." }
-    Assert-PngDimensions -Path $webOrig -ExpectedWidth 640 -ExpectedHeight 480
+    Assert-PngDimensions -Path $webOrigPath -ExpectedWidth 640 -ExpectedHeight 480
+
+    Write-Log '9/11 [Infected] Creating upload session (image/png, 68 bytes) and sending dynamic in-memory EICAR via PUT...'
+    $eicarBytes = New-DynamicEicarBytes
+    $eicarSession = New-UploadSession -Filename 'eicar-probe.png' -ContentType 'image/png' -SizeBytes 68
+    $eicarObjId = [string]$eicarSession.objectId
+    $eicarKey = [string]$eicarSession.objectKey
+    $eicarPutStatus = Invoke-DirectSignedPut -Url ([string]$eicarSession.upload.url) -RequiredHeaders $eicarSession.upload.requiredHeaders -Bytes $eicarBytes
+    if ($eicarPutStatus -notin @(200, 201)) { throw "Direct PUT of dynamic EICAR payload failed with HTTP $eicarPutStatus." }
+    Write-Log "[Infected] Direct in-memory PUT succeeded for objectId=$eicarObjId (68 bytes, no disk write)."
+
+    Write-Log '10/11 [Infected] Polling Ingestion API until real clamd triggers rejected / failed...'
+    $elapsed = 0
+    $eDetail = $null
+    $eOrigStatus = 'pending'
+    $eThumbStatus = 'pending'
+    while ($elapsed -lt $pollTimeout) {
+        $eDetailJson = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${IngestionApiPort}/api/v1/spaces/${DefaultSpaceId}/objects/${eicarObjId}"
+        $eDetail = ($eDetailJson -join "`n") | ConvertFrom-Json
+        $eOrig = $eDetail.types | Where-Object { $_.typeName -eq 'original' } | Select-Object -First 1
+        $eThumb = $eDetail.types | Where-Object { $_.typeName -eq 'thumbnail_png' } | Select-Object -First 1
+        $eOrigStatus = if ($eOrig) { [string]$eOrig.status } else { '' }
+        $eThumbStatus = if ($eThumb) { [string]$eThumb.status } else { '' }
+        if ($eDetail.status -eq 'rejected') { break }
+        if ($eDetail.status -eq 'active') { throw 'SECURITY FAILURE: EICAR payload was promoted to active!' }
+        Start-Sleep -Seconds 1
+        $elapsed++
+    }
+    if (-not $eDetail -or $eDetail.status -ne 'rejected' -or $eOrigStatus -ne 'failed' -or $eThumbStatus -ne 'failed') {
+        throw "Expected EICAR to reach rejected/failed/failed (got orig=$eOrigStatus, thumb=$eThumbStatus)."
+    }
+    $eOrigObj = $eDetail.types | Where-Object { $_.typeName -eq 'original' } | Select-Object -First 1
+    $eThumbObj = $eDetail.types | Where-Object { $_.typeName -eq 'thumbnail_png' } | Select-Object -First 1
+    if ($null -ne $eOrigObj.storageObjectKey -or $null -ne $eThumbObj.storageObjectKey) {
+        throw 'Expected storageObjectKey to be null on rejected object_types.'
+    }
+    if ([string]$eOrigObj.errorMessage -notmatch '(?i)eicar') {
+        throw "Expected real clamd EICAR signature in rejected errorMessage, got '$($eOrigObj.errorMessage)'."
+    }
+    Write-Log "[Infected] Verified rejected / failed / failed with EICAR signature (${elapsed}s)."
+
+    Write-Log '11/11 [Infected] Verifying Quarantine deleted (404), Verified absent (404), and delivery blocked (404)...'
+    $qEicarCode = Get-GcsObjectHttpStatus -Bucket $QuarantineBucket -ObjectKey $eicarKey
+    $vEicarCode = Get-GcsObjectHttpStatus -Bucket $VerifiedBucket -ObjectKey $eicarKey
+    if ($qEicarCode -ne '404') { throw "Infected object must be deleted from Quarantine (got HTTP $qEicarCode)." }
+    if ($vEicarCode -ne '404') { throw "Infected object must never exist in Verified (got HTTP $vEicarCode)." }
+
+    $blockedUrls = @(
+        "http://localhost:${DistributionServicePort}/api/v1/spaces/${DefaultSpaceId}/objects/${eicarObjId}/types/original",
+        "http://localhost:${DistributionServicePort}/api/v1/spaces/${DefaultSpaceId}/objects/${eicarObjId}/types/thumbnail_png",
+        "http://localhost:${WebPort}/api/media/${DefaultSpaceId}/${eicarObjId}/original",
+        "http://localhost:${WebPort}/api/media/${DefaultSpaceId}/${eicarObjId}/thumbnail_png"
+    )
+    foreach ($blockedUrl in $blockedUrls) {
+        $bcode = [string](& curl.exe -sS --connect-timeout 5 --max-time 10 -o NUL -w '%{http_code}' $blockedUrl)
+        if ($bcode -ne '404') { throw "Expected HTTP 404 for infected delivery URL $blockedUrl (got $bcode)." }
+    }
+
+    $webListFinalJson = & curl.exe -fsS --connect-timeout 5 --max-time 10 "http://localhost:${WebPort}/api/spaces/${DefaultSpaceId}/objects"
+    $webListFinal = ($webListFinalJson -join "`n") | ConvertFrom-Json
+    $webRejectedItem = $webListFinal | Where-Object { $_.id -eq $eicarObjId -and $_.status -eq 'rejected' } | Select-Object -First 1
+    if (-not $webRejectedItem) {
+        throw "Web UI objects list did not report rejected status for objectId=$eicarObjId."
+    }
 
     $TestPassed = $true
-    Write-Log 'All E2E smoke tests passed.'
+    Write-Log 'All 5-service + real ClamAV E2E smoke tests (Clean PNG & dynamic EICAR) passed.'
 } catch {
     $ExitCode = 1
     [Console]::Error.WriteLine("[e2e-smoke] ERROR: $($_.Exception.Message)")

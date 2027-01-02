@@ -1,4 +1,5 @@
 export const MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024;
+export const MAX_UPLOAD_FILENAME_LENGTH = 255;
 export const MAX_SPACE_SLUG_LENGTH = 64;
 export const MAX_SPACE_NAME_LENGTH = 255;
 export const MAX_SAFE_STORAGE_QUOTA_BYTES = Number.MAX_SAFE_INTEGER;
@@ -20,7 +21,37 @@ const BYTES_PER_GB = 1024 * 1024 * 1024;
 const BYTES_PER_TB = 1024 * 1024 * 1024 * 1024;
 
 export type ConversionStatus = "pending" | "processing" | "ready" | "failed";
-export type ObjectStatus = "active" | "archived" | "deleted";
+export type ObjectStatus = "quarantined" | "active" | "rejected" | "archived" | "deleted";
+
+const OBJECT_STATUS_SET = new Set<string>([
+  "quarantined",
+  "active",
+  "rejected",
+  "archived",
+  "deleted",
+]);
+
+export interface CreateUploadSessionInput {
+  readonly filename: string;
+  readonly contentType: string;
+  readonly sizeBytes: number;
+}
+
+export interface UploadSessionInstruction {
+  readonly method: "PUT";
+  readonly url: string;
+  readonly expiresAt: string;
+  readonly requiredHeaders: Readonly<Record<string, string>>;
+}
+
+export interface CreateUploadSessionResponse {
+  readonly objectId: string;
+  readonly originalJobId: string;
+  readonly thumbnailJobId: string;
+  readonly status: ObjectStatus;
+  readonly objectKey: string;
+  readonly upload: UploadSessionInstruction;
+}
 
 export interface CosmObjectType {
   readonly id: string;
@@ -354,10 +385,194 @@ export function validateUploadFile(file: UploadFileCandidate): string | null {
   return null;
 }
 
+export function resolveUploadMimeType(file: {
+  readonly name?: string;
+  readonly type?: string;
+}): string | null {
+  const essence = (file.type ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (SUPPORTED_IMAGE_MIME_SET.has(essence)) {
+    return essence;
+  }
+  if (essence.length > 0) {
+    return null;
+  }
+  const filename = (file.name ?? "").trim().toLowerCase();
+  if (filename.endsWith(".jpg") || filename.endsWith(".jpeg")) {
+    return "image/jpeg";
+  }
+  if (filename.endsWith(".png")) {
+    return "image/png";
+  }
+  if (filename.endsWith(".webp")) {
+    return "image/webp";
+  }
+  return null;
+}
+
+export function validateCreateUploadSessionPayload(payload: unknown): {
+  readonly data: CreateUploadSessionInput | null;
+  readonly error: string | null;
+  readonly status: 400 | 413;
+} {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return {
+      data: null,
+      error: "リクエストボディは JSON オブジェクトである必要があります。",
+      status: 400,
+    };
+  }
+
+  const record = payload as Record<string, unknown>;
+  if (typeof record.filename !== "string") {
+    return { data: null, error: "filename は必須の文字列です。", status: 400 };
+  }
+  const filename = record.filename.trim();
+  if (filename.length < 1 || filename.length > MAX_UPLOAD_FILENAME_LENGTH) {
+    return {
+      data: null,
+      error: `filename は 1〜${MAX_UPLOAD_FILENAME_LENGTH} 文字で指定してください。`,
+      status: 400,
+    };
+  }
+  if (containsIsoControlChar(record.filename)) {
+    return { data: null, error: "filename に制御文字を含めることはできません。", status: 400 };
+  }
+
+  if (typeof record.contentType !== "string") {
+    return { data: null, error: "contentType は必須の文字列です。", status: 400 };
+  }
+  const rawContentType = record.contentType.trim();
+  const contentTypeEssence = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (contentTypeEssence.length < 1 || containsIsoControlChar(record.contentType)) {
+    return {
+      data: null,
+      error: "contentType は有効な MIME タイプ文字列で指定してください。",
+      status: 400,
+    };
+  }
+
+  if (typeof record.sizeBytes !== "number" || !Number.isSafeInteger(record.sizeBytes)) {
+    return { data: null, error: "sizeBytes は整数で指定してください。", status: 400 };
+  }
+  if (record.sizeBytes < 1) {
+    return { data: null, error: "sizeBytes は 1 以上の整数で指定してください。", status: 400 };
+  }
+  if (record.sizeBytes > MAX_UPLOAD_SIZE_BYTES) {
+    return {
+      data: null,
+      error: `Uploaded file exceeds maximum allowed size of ${MAX_UPLOAD_SIZE_BYTES} bytes`,
+      status: 413,
+    };
+  }
+
+  return {
+    data: {
+      filename,
+      contentType: rawContentType,
+      sizeBytes: record.sizeBytes,
+    },
+    error: null,
+    status: 400,
+  };
+}
+
+export function parseCreateUploadSessionResponse(
+  payload: unknown,
+): CreateUploadSessionResponse | null {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return null;
+  }
+
+  const record = payload as Record<string, unknown>;
+  const objectId = readNonEmptyString(record.objectId);
+  const originalJobId = readNonEmptyString(record.originalJobId);
+  const thumbnailJobId = readNonEmptyString(record.thumbnailJobId);
+  const status = readNonEmptyString(record.status);
+  const objectKey = readNonEmptyString(record.objectKey);
+
+  if (
+    !objectId ||
+    !isValidUuid(objectId) ||
+    !originalJobId ||
+    !isValidUuid(originalJobId) ||
+    !thumbnailJobId ||
+    !isValidUuid(thumbnailJobId) ||
+    !status ||
+    !OBJECT_STATUS_SET.has(status) ||
+    status !== "quarantined" ||
+    !objectKey
+  ) {
+    return null;
+  }
+
+  const uploadRaw = record.upload;
+  if (typeof uploadRaw !== "object" || uploadRaw === null || Array.isArray(uploadRaw)) {
+    return null;
+  }
+  const uploadRecord = uploadRaw as Record<string, unknown>;
+  const method = readNonEmptyString(uploadRecord.method);
+  const url = readNonEmptyString(uploadRecord.url);
+  const expiresAt = readNonEmptyString(uploadRecord.expiresAt);
+
+  if (method !== "PUT" || !url || !expiresAt) {
+    return null;
+  }
+  try {
+    const parsedUrl = new URL(url);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const headersRaw = uploadRecord.requiredHeaders;
+  if (typeof headersRaw !== "object" || headersRaw === null || Array.isArray(headersRaw)) {
+    return null;
+  }
+  const requiredHeaders: Record<string, string> = {};
+  let hasContentTypeHeader = false;
+  for (const [key, value] of Object.entries(headersRaw as Record<string, unknown>)) {
+    const trimmedKey = key.trim();
+    if (trimmedKey.length === 0 || typeof value !== "string") {
+      return null;
+    }
+    if (trimmedKey.toLowerCase() === "content-type") {
+      hasContentTypeHeader = true;
+    }
+    requiredHeaders[trimmedKey] = value;
+  }
+  if (!hasContentTypeHeader) {
+    return null;
+  }
+
+  return {
+    objectId,
+    originalJobId,
+    thumbnailJobId,
+    status,
+    objectKey,
+    upload: {
+      method: "PUT",
+      url,
+      expiresAt,
+      requiredHeaders,
+    },
+  };
+}
+
+export function isObjectInProgress(obj: CosmObjectItem): boolean {
+  if (obj.status === "rejected" || obj.status === "deleted") {
+    return false;
+  }
+  if (obj.status === "quarantined") {
+    return true;
+  }
+  return obj.types.some((type) => type.status === "pending" || type.status === "processing");
+}
+
 export function hasActiveConversions(objects: readonly CosmObjectItem[]): boolean {
-  return objects.some((obj) =>
-    obj.types.some((type) => type.status === "pending" || type.status === "processing"),
-  );
+  return objects.some(isObjectInProgress);
 }
 
 export function buildDistributionMediaPath(
