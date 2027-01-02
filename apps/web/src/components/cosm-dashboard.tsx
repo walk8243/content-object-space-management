@@ -10,14 +10,18 @@ import {
   formatBytes,
   formatSpaceQuota,
   hasActiveConversions,
+  isObjectInProgress,
   isSpaceRegistered,
+  parseCreateUploadSessionResponse,
   parseSpacesDirectoryResponse,
+  resolveUploadMimeType,
   validateUploadFile,
   type ApiErrorPayload,
   type ConversionStatus,
   type CosmObjectItem,
   type CosmObjectType,
   type CosmSpaceItem,
+  type ObjectStatus,
 } from "../lib/cosm-types.ts";
 import { SpaceCreateForm } from "./space-create-form.tsx";
 
@@ -66,6 +70,33 @@ function statusLabel(status: ConversionStatus): string {
       return "pending";
     case "failed":
       return "failed";
+  }
+}
+
+function objectStatusBadgeClasses(status: ObjectStatus): string {
+  switch (status) {
+    case "active":
+      return "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300";
+    case "quarantined":
+      return "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-300";
+    case "rejected":
+      return "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300";
+    case "archived":
+    case "deleted":
+      return "border-zinc-200 bg-zinc-50 text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300";
+  }
+}
+
+function objectStatusLabel(status: ObjectStatus): string {
+  switch (status) {
+    case "quarantined":
+      return "quarantined（スキャン中）";
+    case "rejected":
+      return "rejected（拒否）";
+    case "active":
+    case "archived":
+    case "deleted":
+      return status;
   }
 }
 
@@ -502,28 +533,77 @@ export function CosmDashboard({
       return;
     }
 
+    const contentType = resolveUploadMimeType(selectedFile);
+    const filename = selectedFile.name.trim();
+    if (!contentType || filename.length === 0) {
+      setFileError("対応していない形式です。JPEG / PNG / WebP 画像を選択してください。");
+      return;
+    }
+
     const targetSpaceId = selectedSpaceId;
-    const targetObjectsApiPath = `/api/spaces/${encodeURIComponent(targetSpaceId)}/objects`;
+    const uploadSessionApiPath = `/api/spaces/${encodeURIComponent(targetSpaceId)}/objects/upload-sessions`;
 
     setIsUploading(true);
     try {
-      const formData = new FormData();
-      formData.append("file", selectedFile);
-
-      const response = await fetch(targetObjectsApiPath, {
+      const sessionResponse = await fetch(uploadSessionApiPath, {
         method: "POST",
-        body: formData,
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          filename,
+          contentType,
+          sizeBytes: selectedFile.size,
+        }),
       });
 
-      if (!response.ok) {
-        const message = await extractErrorMessage(response, "画像のアップロードに失敗しました");
+      if (!sessionResponse.ok) {
+        const message = await extractErrorMessage(
+          sessionResponse,
+          "アップロードセッションの作成に失敗しました",
+        );
         if (isMountedRef.current && selectedSpaceIdRef.current === targetSpaceId) {
           setUploadError(message);
         }
         return;
       }
 
-      const created = (await response.json()) as CosmObjectItem;
+      const rawSession: unknown = await sessionResponse.json();
+      const session = parseCreateUploadSessionResponse(rawSession);
+      if (!session) {
+        if (isMountedRef.current && selectedSpaceIdRef.current === targetSpaceId) {
+          setUploadError("アップロードセッションの応答形式が不正です。");
+        }
+        return;
+      }
+
+      let putResponse: Response;
+      try {
+        putResponse = await fetch(session.upload.url, {
+          method: session.upload.method,
+          headers: session.upload.requiredHeaders,
+          body: selectedFile,
+        });
+      } catch (putErr: unknown) {
+        if (isMountedRef.current && selectedSpaceIdRef.current === targetSpaceId) {
+          const detail = putErr instanceof Error ? putErr.message : "通信エラーが発生しました";
+          setUploadError(`Quarantine ストレージへの直接アップロードに失敗しました: ${detail}`);
+          void fetchObjects(true);
+        }
+        return;
+      }
+
+      if (!putResponse.ok) {
+        if (isMountedRef.current && selectedSpaceIdRef.current === targetSpaceId) {
+          setUploadError(
+            `Quarantine ストレージへの直接アップロードに失敗しました (HTTP ${putResponse.status})`,
+          );
+          void fetchObjects(true);
+        }
+        return;
+      }
+
       if (!isMountedRef.current || selectedSpaceIdRef.current !== targetSpaceId) {
         return;
       }
@@ -531,14 +611,15 @@ export function CosmDashboard({
       activeFetchAbortRef.current?.abort();
       fetchSeqRef.current += 1;
 
-      setUploadSuccess(`「${created.name}」をアップロードしました。サムネイル変換を開始します。`);
+      setUploadSuccess(
+        `「${filename}」を Quarantine バケットへアップロードしました。ウイルススキャン完了後にサムネイル変換を開始します。`,
+      );
       setSelectedFile(null);
       setFileError(null);
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
 
-      setObjects((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
       setListError(null);
       setLastUpdatedAt(new Date().toISOString());
       await fetchObjects(true);
@@ -559,9 +640,9 @@ export function CosmDashboard({
   }
 
   const readyThumbnailCount = objects.filter(
-    (obj) => findType(obj, "thumbnail_png")?.status === "ready",
+    (obj) => obj.status === "active" && findType(obj, "thumbnail_png")?.status === "ready",
   ).length;
-  const activeCount = objects.filter((obj) => hasActiveConversions([obj])).length;
+  const activeCount = objects.filter(isObjectInProgress).length;
   const spaceOptions = buildSpaceSelectOptions(
     spaces,
     selectedSpaceId,
@@ -712,7 +793,7 @@ export function CosmDashboard({
             画像アップロード
           </h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400">
-            JPEG / PNG / WebP（上限 {formatBytes(MAX_UPLOAD_SIZE_BYTES)}）・Ingestion API 経由
+            JPEG / PNG / WebP（上限 {formatBytes(MAX_UPLOAD_SIZE_BYTES)}）・署名付き URL で Quarantine バケットへ直接 PUT（ClamAV スキャン後に変換・公開）
           </p>
         </div>
 
@@ -840,9 +921,10 @@ export function CosmDashboard({
         ) : (
           <ul className="space-y-4">
             {objects.map((object) => {
+              const originalType = findType(object, "original");
               const thumbnailType = findType(object, "thumbnail_png");
               const thumbnailUrl =
-                thumbnailType?.status === "ready"
+                object.status === "active" && thumbnailType?.status === "ready"
                   ? buildDistributionMediaPath(
                       object.spaceId,
                       object.id,
@@ -873,13 +955,17 @@ export function CosmDashboard({
                           />
                         ) : (
                           <div className="flex h-full w-full items-center justify-center px-4 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                            {isThumbnailBroken
-                              ? "サムネイルの読み込みに失敗しました"
-                              : thumbnailType?.status === "failed"
-                                ? "サムネイル変換失敗"
-                                : thumbnailType?.status === "processing"
-                                  ? "サムネイル変換中..."
-                                  : "サムネイル待機中..."}
+                            {object.status === "rejected"
+                              ? "スキャン拒否（配信遮断）"
+                              : object.status === "quarantined"
+                                ? "ウイルススキャン待機・実行中..."
+                                : isThumbnailBroken
+                                  ? "サムネイルの読み込みに失敗しました"
+                                  : thumbnailType?.status === "failed"
+                                    ? "サムネイル変換失敗"
+                                    : thumbnailType?.status === "processing"
+                                      ? "サムネイル変換中..."
+                                      : "サムネイル待機中..."}
                           </div>
                         )}
                       </div>
@@ -898,10 +984,22 @@ export function CosmDashboard({
                             Object ID: {object.id}
                           </p>
                         </div>
-                        <span className="rounded-full border border-zinc-200 bg-zinc-50 px-2.5 py-0.5 text-xs font-medium text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
-                          {object.status}
+                        <span
+                          className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${objectStatusBadgeClasses(object.status)}`}
+                        >
+                          {objectStatusLabel(object.status)}
                         </span>
                       </div>
+
+                      {object.status === "rejected" ? (
+                        <div
+                          role="alert"
+                          className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-200"
+                        >
+                          {originalType?.errorMessage ??
+                            "ウイルス検出または形式検証失敗により入稿が拒否されました。"}
+                        </div>
+                      ) : null}
 
                       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-600 dark:text-zinc-400">
                         <span>元形式: {object.originalContentType}</span>
@@ -915,7 +1013,7 @@ export function CosmDashboard({
                         <div className="grid gap-2 sm:grid-cols-2">
                           {object.types.map((type) => {
                             const mediaHref =
-                              type.status === "ready"
+                              object.status === "active" && type.status === "ready"
                                 ? buildDistributionMediaPath(
                                     object.spaceId,
                                     object.id,
