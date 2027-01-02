@@ -317,8 +317,9 @@ curl -fsS -X POST \
 | ClamAV (`clamd`) | `CLAMD_HOST=localhost`, `CLAMD_PORT=3310` | `CLAMD_HOST=clamav`, `CLAMD_PORT=3310` |
 | GCP プロジェクト ID | `GCP_PROJECT_ID=cosm-local` | `GCP_PROJECT_ID=cosm-local` |
 
-- `Ingestion API` (Spring Boot) は Write 窓口として PostgreSQL・Cloud Storage・Cloud Pub/Sub に接続します。
-- `Conversion Worker` (Rust) は DB へ直接接続せず、Cloud Storage と Cloud Pub/Sub のみ利用します。
+- `Ingestion API` (Spring Boot) は Write 窓口として PostgreSQL・Cloud Pub/Sub に接続し、Quarantine 向け V4 署名付き URL を発行します（Cloud Storage オブジェクトへの直接 Read/Write なし）。
+- `Virus Scan Worker` (Rust) は DB へ直接接続せず、Cloud Storage（Quarantine Read/Delete・Verified Create/Read）・Cloud Pub/Sub・ClamAV (`clamd:3310`) のみ利用します。
+- `Conversion Worker` (Rust) は DB・Quarantine バケットへ直接接続せず、Cloud Storage（Verified）と Cloud Pub/Sub のみ利用します。
 - `Distribution Service` (Bun) は Read 専用として、`cosm-verified-local` バケットおよび DB Read 経路のみを利用します。
 
 ## トラブルシューティング

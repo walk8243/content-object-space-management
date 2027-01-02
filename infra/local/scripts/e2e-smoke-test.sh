@@ -49,7 +49,7 @@ export COSM_DEFAULT_SPACE_ID="00000000-0000-0000-0000-000000000001"
 
 DEFAULT_SPACE_ID="${COSM_DEFAULT_SPACE_ID}"
 # Solid RGB 640x480 PNG (1587 bytes, zlib level 9) embedded so no external image tool is required.
-SAMPLE_PNG_B64="iVBORw0KGgoAAAANSUhEUgAAAoAAAAHgCAIAAAC6s0uzAAAF+klEQVR42u3VMQ0AAAgEsZeDRCQiCxewNKmCWy7VAwAciwQAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAqAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABqwAABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAGDAAYMAAYMABgwABgwACAAQOAAQMABgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAGDAAYMAAYMABgwABgwACAAQOAAQMABgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAGDAAYMAAYMABgwABgwACAAQOAAQMABgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYsAQAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMAAYsAoAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAqAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA8C/BeFp4trnM94UAAAAAElFTkSuQmCC"
+SAMPLE_PNG_B64="iVBORw0KGgoAAAANSUhEUgAAAoAAAAHgCAIAAAC6s0uzAAAF+klEQVR42u3VMQ0AAAgEsZeDRCQiCxewNKmCWy7VAwAciwQAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAqAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABqwAABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAGDAAYMAAYMABgwABgwACAAQOAAQMABgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAGDAAYMAAYMABgwABgwACAAQOAAQMABgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAGDAAYMAAYMABgwABgwACAAQOAAQMABgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYsAQAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMAAYsAoAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAYMAqAIABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA8C/BeFp4trnM94UAAAAAElFTkSuQmCC"
 
 STACK_STARTED=0
 TEST_PASSED=0
@@ -237,6 +237,32 @@ extract_type_status() {
   tr -d '\r\n' | sed -n 's/.*"typeName"[[:space:]]*:[[:space:]]*"'"${tname}"'"[^}]*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 }
 
+extract_array_object() {
+  target_id="$1"
+  tr -d '\r\n' | awk -v id="${target_id}" '
+    {
+      s = $0
+      while (match(s, /\{"id"[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*,[[:space:]]*"spaceId"[[:space:]]*:/)) {
+        rest = substr(s, RSTART)
+        prefix_len = RLENGTH
+        tail = substr(rest, prefix_len + 1)
+        if (match(tail, /\},[[:space:]]*\{"id"[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*,[[:space:]]*"spaceId"[[:space:]]*:/)) {
+          entry = substr(rest, 1, prefix_len + RSTART)
+          s = substr(tail, RSTART + 1)
+          sub(/^,[[:space:]]*/, "", s)
+        } else {
+          entry = rest
+          s = ""
+        }
+        if (entry ~ ("[{]\"id\"[[:space:]]*:[[:space:]]*\"" id "\"")) {
+          print entry
+          exit 0
+        }
+      }
+    }
+  '
+}
+
 encode_gcs_key() {
   printf '%s' "$1" | sed 's|/|%2F|g'
 }
@@ -321,6 +347,7 @@ main() {
   decode_base64 "${sample_png}"
   assert_png_dimensions "${sample_png}" 640 480
   png_size="$(wc -c <"${sample_png}" | tr -d ' \r\n')"
+  [ "${png_size}" = "1587" ] || fail "Embedded PNG fixture size mismatch: expected 1587 bytes, got '${png_size}'."
 
   clean_session_body="${TMP_DIR}/clean-session.json"
   clean_session_status="$(curl -sS --connect-timeout 5 --max-time 15 -o "${clean_session_body}" -w '%{http_code}' \
@@ -422,9 +449,10 @@ main() {
   web_list_status="$(curl -sS --connect-timeout 5 --max-time 10 -o "${web_list_body}" -w '%{http_code}' \
     "http://localhost:${WEB_PORT}/api/spaces/${DEFAULT_SPACE_ID}/objects")"
   [ "${web_list_status}" = "200" ] || fail "Web UI GET objects list returned HTTP ${web_list_status}."
-  grep -Fq "${clean_obj_id}" "${web_list_body}" || fail "Web UI objects list missing clean objectId=${clean_obj_id}."
-  web_thumb_status="$(extract_type_status thumbnail_png <"${web_list_body}")"
-  [ "${web_thumb_status}" = "ready" ] || fail "Web UI objects list did not report thumbnail_png=ready (got '${web_thumb_status}')."
+  web_clean_entry="$(extract_array_object "${clean_obj_id}" <"${web_list_body}")"
+  [ -n "${web_clean_entry}" ] || fail "Web UI objects list missing clean objectId=${clean_obj_id}."
+  web_thumb_status="$(printf '%s' "${web_clean_entry}" | extract_type_status thumbnail_png)"
+  [ "${web_thumb_status}" = "ready" ] || fail "Web UI objects list did not report thumbnail_png=ready for objectId=${clean_obj_id} (got '${web_thumb_status}')."
 
   dist_orig="${TMP_DIR}/dist-original.png"
   dist_orig_hdr="${TMP_DIR}/dist-original.hdr"
@@ -553,8 +581,10 @@ main() {
   web_list_final_status="$(curl -sS --connect-timeout 5 --max-time 10 -o "${web_list_final}" -w '%{http_code}' \
     "http://localhost:${WEB_PORT}/api/spaces/${DEFAULT_SPACE_ID}/objects")"
   [ "${web_list_final_status}" = "200" ] || fail "Final Web UI objects list returned HTTP ${web_list_final_status}."
-  grep -Fq "${eicar_obj_id}" "${web_list_final}" || fail "Web UI objects list missing rejected objectId=${eicar_obj_id}."
-  grep -Fq '"status":"rejected"' "${web_list_final}" || fail "Web UI objects list missing status='rejected'."
+  web_eicar_entry="$(extract_array_object "${eicar_obj_id}" <"${web_list_final}")"
+  [ -n "${web_eicar_entry}" ] || fail "Web UI objects list missing rejected objectId=${eicar_obj_id}."
+  web_eicar_status="$(printf '%s' "${web_eicar_entry}" | extract_object_status)"
+  [ "${web_eicar_status}" = "rejected" ] || fail "Web UI objects list did not report status='rejected' for objectId=${eicar_obj_id} (got '${web_eicar_status}')."
 
   TEST_PASSED=1
   log "All 5-service + real ClamAV E2E smoke tests (Clean PNG & dynamic EICAR) passed."
