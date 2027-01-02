@@ -5,7 +5,9 @@ import lombok.RequiredArgsConstructor;
 
 @RequiredArgsConstructor
 public enum ObjectStatus {
+	QUARANTINED("quarantined"),
 	ACTIVE("active"),
+	REJECTED("rejected"),
 	ARCHIVED("archived"),
 	DELETED("deleted");
 

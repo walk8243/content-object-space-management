@@ -14,6 +14,22 @@ public record CosmObject(
 		Map<String, Object> metadata,
 		Instant createdAt,
 		Instant updatedAt,
+		Instant uploadExpiresAt,
 		List<ObjectType> types
 ) {
+
+	public CosmObject(
+			UUID id,
+			UUID spaceId,
+			String name,
+			String originalContentType,
+			ObjectStatus status,
+			Map<String, Object> metadata,
+			Instant createdAt,
+			Instant updatedAt,
+			List<ObjectType> types
+	) {
+		this(id, spaceId, name, originalContentType, status, metadata, createdAt, updatedAt, null, types);
+	}
+
 }
