@@ -42,7 +42,10 @@ import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 import xyz.walk8243.cosm.ingestion.pubsub.ConversionJobDlqPoller;
 import xyz.walk8243.cosm.ingestion.pubsub.ConversionResultPoller;
+import xyz.walk8243.cosm.ingestion.pubsub.ExpiredUploadSessionCleaner;
 import xyz.walk8243.cosm.ingestion.pubsub.OutboxRelayPoller;
+import xyz.walk8243.cosm.ingestion.pubsub.QuarantineScanDlqPoller;
+import xyz.walk8243.cosm.ingestion.pubsub.VirusScanResultPoller;
 
 @Testcontainers
 @SpringBootTest(
@@ -50,8 +53,15 @@ import xyz.walk8243.cosm.ingestion.pubsub.OutboxRelayPoller;
 		properties = {
 				"cosm.pubsub.results-poller.enabled=false",
 				"cosm.pubsub.jobs-dlq-poller.enabled=false",
+				"cosm.pubsub.scan-results-poller.enabled=false",
+				"cosm.pubsub.quarantine-dlq-poller.enabled=false",
 				"cosm.pubsub.outbox-poller.enabled=false",
 				"cosm.pubsub.outbox-cleanup.enabled=false",
+				"cosm.upload.expired-session-cleaner.enabled=false",
+				"cosm.storage.public-base-url=http://localhost:24443",
+				"cosm.storage.quarantine-bucket=cosm-quarantine-local",
+				"cosm.storage.signed-url-ttl-seconds=900",
+				"cosm.storage.upload-session-grace-seconds=1800",
 				"cosm.pubsub.outbox-poller.initial-backoff-ms=1000",
 				"cosm.pubsub.outbox-poller.max-backoff-ms=10000",
 				"cosm.pubsub.outbox-poller.max-attempts=3"
@@ -79,8 +89,12 @@ class IngestionApiIntegrationTest {
 	private static final List<String> PUBLISHED_JOBS = new CopyOnWriteArrayList<>();
 	private static final List<QueuedResult> RESULT_QUEUE = new CopyOnWriteArrayList<>();
 	private static final List<QueuedRawMessage> DLQ_QUEUE = new CopyOnWriteArrayList<>();
+	private static final List<QueuedResult> SCAN_RESULT_QUEUE = new CopyOnWriteArrayList<>();
+	private static final List<QueuedRawMessage> SCAN_DLQ_QUEUE = new CopyOnWriteArrayList<>();
 	private static final List<String> ACKNOWLEDGED_IDS = new CopyOnWriteArrayList<>();
 	private static final List<String> DLQ_ACKNOWLEDGED_IDS = new CopyOnWriteArrayList<>();
+	private static final List<String> SCAN_RESULT_ACKED_IDS = new CopyOnWriteArrayList<>();
+	private static final List<String> SCAN_DLQ_ACKED_IDS = new CopyOnWriteArrayList<>();
 	private static final AtomicBoolean FAIL_STORAGE = new AtomicBoolean(false);
 	private static final AtomicBoolean FAIL_PUBLISH = new AtomicBoolean(false);
 	private static final HttpServer FAKE_GCP = startFakeGcpServer();
@@ -97,6 +111,15 @@ class IngestionApiIntegrationTest {
 
 	@Autowired
 	private ConversionJobDlqPoller jobDlqPoller;
+
+	@Autowired
+	private VirusScanResultPoller scanResultPoller;
+
+	@Autowired
+	private QuarantineScanDlqPoller scanDlqPoller;
+
+	@Autowired
+	private ExpiredUploadSessionCleaner expiredSessionCleaner;
 
 	@Autowired
 	private OutboxRelayPoller outboxRelayPoller;
@@ -132,8 +155,12 @@ class IngestionApiIntegrationTest {
 		PUBLISHED_JOBS.clear();
 		RESULT_QUEUE.clear();
 		DLQ_QUEUE.clear();
+		SCAN_RESULT_QUEUE.clear();
+		SCAN_DLQ_QUEUE.clear();
 		ACKNOWLEDGED_IDS.clear();
 		DLQ_ACKNOWLEDGED_IDS.clear();
+		SCAN_RESULT_ACKED_IDS.clear();
+		SCAN_DLQ_ACKED_IDS.clear();
 		FAIL_STORAGE.set(false);
 		FAIL_PUBLISH.set(false);
 	}
@@ -580,6 +607,154 @@ class IngestionApiIntegrationTest {
 		assertTrue(corruptThumb.path("errorMessage").asString().contains("attributes.jobId"));
 	}
 
+	@Test
+	void createsUploadSessionsEnforcesMonotonicScanLifecycleHandlesDlqAndExpiry() throws Exception {
+		// 1. Validation errors on POST /upload-sessions
+		assertEquals(400, postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"a.png\",\"contentType\":\"image/png\",\"sizeBytes\":0}").statusCode());
+		assertEquals(400, postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"a.jpg\",\"contentType\":\"image/png\",\"sizeBytes\":100}").statusCode());
+		assertEquals(400, postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"a.png\",\"contentType\":\"image/png\",\"sizeBytes\":12.5}").statusCode());
+		assertEquals(415, postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"evil.html\",\"contentType\":\"text/html\",\"sizeBytes\":100}").statusCode());
+		assertEquals(413, postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"big.png\",\"contentType\":\"image/png\",\"sizeBytes\":10485761}").statusCode());
+		assertEquals(404, postJson("/api/v1/spaces/99999999-9999-9999-9999-999999999999/objects/upload-sessions",
+				"{\"filename\":\"a.png\",\"contentType\":\"image/png\",\"sizeBytes\":100}").statusCode());
+
+		// 2. Clean flow: quarantined -> active + original ready (Verified) + outbox -> conversion ready
+		HttpResponse<String> cleanRes = postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"clean.png\",\"contentType\":\"image/png\",\"sizeBytes\":2048}");
+		assertEquals(201, cleanRes.statusCode(), cleanRes::body);
+		JsonNode cleanSession = JSON.readTree(cleanRes.body());
+		String cleanObjId = cleanSession.path("objectId").asString();
+		String cleanOrigJobId = cleanSession.path("originalJobId").asString();
+		String cleanThumbJobId = cleanSession.path("thumbnailJobId").asString();
+		String cleanKey = cleanSession.path("objectKey").asString();
+		assertEquals("quarantined", cleanSession.path("status").asString());
+		assertEquals("PUT", cleanSession.path("upload").path("method").asString());
+		assertTrue(cleanSession.path("upload").path("url").asString()
+				.startsWith("http://localhost:24443/cosm-quarantine-local/"));
+		assertEquals(0, countOutboxRows());
+
+		String cleanEvent = JSON.writeValueAsString(Map.ofEntries(
+				Map.entry("jobId", cleanOrigJobId),
+				Map.entry("spaceId", DEFAULT_SPACE_ID.toString()),
+				Map.entry("objectId", cleanObjId),
+				Map.entry("bucket", "cosm-verified-local"),
+				Map.entry("objectKey", cleanKey),
+				Map.entry("status", "clean"),
+				Map.entry("contentType", "image/png"),
+				Map.entry("sizeBytes", 2048)
+		));
+		SCAN_RESULT_QUEUE.add(new QueuedResult("scan-clean-1", "s1", cleanEvent));
+		SCAN_RESULT_QUEUE.add(new QueuedResult("scan-clean-dup", "s2", cleanEvent));
+		// Late failed after active must be ignored
+		SCAN_RESULT_QUEUE.add(new QueuedResult("scan-late-fail", "s3", JSON.writeValueAsString(Map.of(
+				"jobId", cleanOrigJobId,
+				"spaceId", DEFAULT_SPACE_ID.toString(),
+				"objectId", cleanObjId,
+				"status", "failed",
+				"errorCode", "late_error"
+		))));
+		assertEquals(3, scanResultPoller.pollOnce());
+		assertEquals(List.of("scan-clean-1", "scan-clean-dup", "scan-late-fail"), SCAN_RESULT_ACKED_IDS);
+		assertEquals(1, countOutboxRows(), "Duplicate clean must not create duplicate outbox events");
+
+		JsonNode activeObj = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + cleanObjId);
+		assertEquals("active", activeObj.path("status").asString());
+		assertEquals("ready", findType(activeObj.path("types"), "original").path("status").asString());
+		assertEquals("cosm-verified-local", findType(activeObj.path("types"), "original").path("storageBucket").asString());
+		assertEquals(1, outboxRelayPoller.pollOnce());
+		JsonNode relayedJob = JSON.readTree(PUBLISHED_JOBS.get(0));
+		assertEquals(cleanThumbJobId, relayedJob.path("jobId").asString());
+		assertEquals("cosm-verified-local", relayedJob.path("sourceBucket").asString());
+
+		// 3. Infected flow + late clean ignored
+		JsonNode infSession = JSON.readTree(postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"eicar.png\",\"contentType\":\"image/png\",\"sizeBytes\":68}").body());
+		String infObjId = infSession.path("objectId").asString();
+		String infOrigJobId = infSession.path("originalJobId").asString();
+		String infKey = infSession.path("objectKey").asString();
+
+		SCAN_RESULT_QUEUE.add(new QueuedResult("scan-inf-1", "s4", JSON.writeValueAsString(Map.ofEntries(
+				Map.entry("jobId", infOrigJobId),
+				Map.entry("spaceId", DEFAULT_SPACE_ID.toString()),
+				Map.entry("objectId", infObjId),
+				Map.entry("bucket", "cosm-quarantine-local"),
+				Map.entry("objectKey", infKey),
+				Map.entry("status", "infected"),
+				Map.entry("signature", "Win.Test.EICAR_HDB-1")
+		))));
+		SCAN_RESULT_QUEUE.add(new QueuedResult("scan-late-clean", "s5", JSON.writeValueAsString(Map.ofEntries(
+				Map.entry("jobId", infOrigJobId),
+				Map.entry("spaceId", DEFAULT_SPACE_ID.toString()),
+				Map.entry("objectId", infObjId),
+				Map.entry("bucket", "cosm-verified-local"),
+				Map.entry("objectKey", infKey),
+				Map.entry("status", "clean")
+		))));
+		assertEquals(2, scanResultPoller.pollOnce());
+		assertEquals(1, countOutboxRows(), "Infected/late-clean must never insert outbox events");
+
+		JsonNode rejectedObj = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + infObjId);
+		assertEquals("rejected", rejectedObj.path("status").asString());
+		assertEquals("failed", findType(rejectedObj.path("types"), "original").path("status").asString());
+		assertTrue(findType(rejectedObj.path("types"), "original").path("storageObjectKey").isNull());
+		assertEquals("failed", findType(rejectedObj.path("types"), "thumbnail_png").path("status").asString());
+
+		// 4. Clean result with wrong bucket is rejected instead of promoted
+		JsonNode wrongBucketSession = JSON.readTree(postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"wrongbucket.png\",\"contentType\":\"image/png\",\"sizeBytes\":100}").body());
+		SCAN_RESULT_QUEUE.add(new QueuedResult("scan-wrong-bucket", "s6", JSON.writeValueAsString(Map.ofEntries(
+				Map.entry("jobId", wrongBucketSession.path("originalJobId").asString()),
+				Map.entry("spaceId", DEFAULT_SPACE_ID.toString()),
+				Map.entry("objectId", wrongBucketSession.path("objectId").asString()),
+				Map.entry("bucket", "cosm-quarantine-local"),
+				Map.entry("objectKey", wrongBucketSession.path("objectKey").asString()),
+				Map.entry("status", "clean")
+		))));
+		assertEquals(1, scanResultPoller.pollOnce());
+		assertEquals("rejected", getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/"
+				+ wrongBucketSession.path("objectId").asString()).path("status").asString());
+
+		// 5. QuarantineScanDlqPoller rescues corrupted payload via attributes.objectId (5-segment key)
+		JsonNode dlqSession = JSON.readTree(postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"scandlq.png\",\"contentType\":\"image/png\",\"sizeBytes\":100}").body());
+		String dlqObjId = dlqSession.path("objectId").asString();
+		String dlqKey = dlqSession.path("objectKey").asString();
+		SCAN_DLQ_QUEUE.add(new QueuedRawMessage(
+				"sdlq-fallback", "sd1", "!!!bad-b64!!!",
+				Map.of("objectId", dlqKey, "CloudPubSubDeadLetterSourceDeliveryCount", "5")
+		));
+		SCAN_DLQ_QUEUE.add(new QueuedRawMessage("sdlq-poison", "sd2", "!!!bad-b64!!!", Map.of()));
+		assertEquals(2, scanDlqPoller.pollOnce());
+		assertEquals(List.of("sdlq-fallback", "sdlq-poison"), SCAN_DLQ_ACKED_IDS);
+		assertEquals("rejected", getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/" + dlqObjId)
+				.path("status").asString());
+
+		// 6. ExpiredUploadSessionCleaner leaves fresh quarantined sessions and expires stale ones
+		JsonNode freshSession = JSON.readTree(postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"fresh.png\",\"contentType\":\"image/png\",\"sizeBytes\":100}").body());
+		JsonNode staleSession = JSON.readTree(postJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions",
+				"{\"filename\":\"stale.png\",\"contentType\":\"image/png\",\"sizeBytes\":100}").body());
+		Instant now = Instant.now();
+		jdbcClient.sql("UPDATE objects SET upload_expires_at = :expiredAt WHERE id = :id")
+				.param("expiredAt", java.time.OffsetDateTime.ofInstant(now.minusSeconds(1801), java.time.ZoneOffset.UTC))
+				.param("id", UUID.fromString(staleSession.path("objectId").asString()))
+				.update();
+		assertEquals(1, expiredSessionCleaner.cleanupOnce(now));
+		assertEquals("quarantined", getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/"
+				+ freshSession.path("objectId").asString()).path("status").asString());
+		assertEquals("rejected", getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/"
+				+ staleSession.path("objectId").asString()).path("status").asString());
+	}
+
+	private int countOutboxRows() {
+		return jdbcClient.sql("SELECT COUNT(*) FROM outbox_events").query(Integer.class).single();
+	}
+
 	private HttpResponse<String> postJson(String path, String rawJson) throws Exception {
 		try (HttpClient client = HttpClient.newHttpClient()) {
 			return client.send(
@@ -720,6 +895,61 @@ class IngestionApiIntegrationTest {
 						JsonNode root = JSON.readTree(exchange.getRequestBody().readAllBytes());
 						for (JsonNode id : root.path("ackIds")) {
 							DLQ_ACKNOWLEDGED_IDS.add(id.asString());
+						}
+						sendJson(exchange, 200, "{}");
+					});
+			server.createContext("/v1/projects/cosm-local/subscriptions/cosm-scan-results-ingestion:pull",
+					exchange -> {
+						exchange.getRequestBody().readAllBytes();
+						if (SCAN_RESULT_QUEUE.isEmpty()) {
+							sendJson(exchange, 200, "{}");
+							return;
+						}
+						List<Map<String, Object>> items = new CopyOnWriteArrayList<>();
+						while (!SCAN_RESULT_QUEUE.isEmpty()) {
+							QueuedResult item = SCAN_RESULT_QUEUE.remove(0);
+							String b64 = Base64.getEncoder()
+									.encodeToString(item.data().getBytes(StandardCharsets.UTF_8));
+							items.add(Map.of(
+									"ackId", item.ackId(),
+									"message", Map.of("messageId", item.messageId(), "data", b64)
+							));
+						}
+						sendJson(exchange, 200, JSON.writeValueAsString(Map.of("receivedMessages", items)));
+					});
+			server.createContext("/v1/projects/cosm-local/subscriptions/cosm-scan-results-ingestion:acknowledge",
+					exchange -> {
+						JsonNode root = JSON.readTree(exchange.getRequestBody().readAllBytes());
+						for (JsonNode id : root.path("ackIds")) {
+							SCAN_RESULT_ACKED_IDS.add(id.asString());
+						}
+						sendJson(exchange, 200, "{}");
+					});
+			server.createContext("/v1/projects/cosm-local/subscriptions/cosm-quarantine-events-dlq-ingestion:pull",
+					exchange -> {
+						exchange.getRequestBody().readAllBytes();
+						if (SCAN_DLQ_QUEUE.isEmpty()) {
+							sendJson(exchange, 200, "{}");
+							return;
+						}
+						List<Map<String, Object>> items = new CopyOnWriteArrayList<>();
+						while (!SCAN_DLQ_QUEUE.isEmpty()) {
+							QueuedRawMessage item = SCAN_DLQ_QUEUE.remove(0);
+							Map<String, Object> msg = new java.util.LinkedHashMap<>();
+							msg.put("messageId", item.messageId());
+							msg.put("data", item.rawBase64Data());
+							if (!item.attributes().isEmpty()) {
+								msg.put("attributes", item.attributes());
+							}
+							items.add(Map.of("ackId", item.ackId(), "message", msg));
+						}
+						sendJson(exchange, 200, JSON.writeValueAsString(Map.of("receivedMessages", items)));
+					});
+			server.createContext("/v1/projects/cosm-local/subscriptions/cosm-quarantine-events-dlq-ingestion:acknowledge",
+					exchange -> {
+						JsonNode root = JSON.readTree(exchange.getRequestBody().readAllBytes());
+						for (JsonNode id : root.path("ackIds")) {
+							SCAN_DLQ_ACKED_IDS.add(id.asString());
 						}
 						sendJson(exchange, 200, "{}");
 					});
