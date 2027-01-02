@@ -94,6 +94,9 @@ public final class GcsV4SigningCalculator {
 					"Signed URL TTL must be between 1 and "
 							+ CosmProperties.MAX_V4_SIGNED_URL_TTL_SECONDS + " seconds, got " + expiresSeconds);
 		}
+		if (request.contentType() == null || request.contentType().isBlank()) {
+			throw new IllegalArgumentException("contentType must not be blank");
+		}
 		if (serviceAccountEmail == null || serviceAccountEmail.isBlank()) {
 			throw new IllegalArgumentException("serviceAccountEmail must not be blank");
 		}
@@ -104,19 +107,20 @@ public final class GcsV4SigningCalculator {
 		String schemeAndHost = scheme + "://" + hostHeader;
 
 		String canonicalUri = buildPathStyleCanonicalUri(request.bucket(), request.objectKey());
+		String contentType = request.contentType().trim();
 		String contentLengthRange = request.sizeBytes() + "," + request.sizeBytes();
 		String objectIdStr = request.objectId().toString();
 		String jobIdStr = request.originalJobId().toString();
 
 		Map<String, String> requiredHeaders = new LinkedHashMap<>();
-		requiredHeaders.put(HEADER_CONTENT_TYPE, request.contentType());
+		requiredHeaders.put(HEADER_CONTENT_TYPE, contentType);
 		requiredHeaders.put(HEADER_CONTENT_LENGTH_RANGE, contentLengthRange);
 		requiredHeaders.put(HEADER_META_OBJECT_ID, objectIdStr);
 		requiredHeaders.put(HEADER_META_JOB_ID, jobIdStr);
 
 		// V4 spec: lowercase header names sorted lexicographically.
 		TreeMap<String, String> canonicalHeaderMap = new TreeMap<>();
-		canonicalHeaderMap.put("content-type", request.contentType().trim());
+		canonicalHeaderMap.put("content-type", contentType);
 		canonicalHeaderMap.put("host", hostHeader);
 		canonicalHeaderMap.put("x-goog-content-length-range", contentLengthRange);
 		canonicalHeaderMap.put("x-goog-meta-cosm-job-id", jobIdStr);

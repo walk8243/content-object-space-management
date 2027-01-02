@@ -128,7 +128,7 @@ public class VirusScanResultService {
 		// Step 3: only when BOTH Step 1 and Step 2 updated 1 row, enqueue conversion jobs into outbox_events.
 		List<ObjectType> pendingDerived = objectRepository.findPendingDerivedTypesByObjectId(result.objectId());
 		Instant now = clock.instant();
-		String resolvedContentType = resolveContentType(result, pendingDerived);
+		String resolvedContentType = resolveSourceContentType(result);
 		int enqueuedCount = 0;
 
 		for (ObjectType derived : pendingDerived) {
@@ -241,12 +241,15 @@ public class VirusScanResultService {
 		return "Virus scan failed";
 	}
 
-	private static String resolveContentType(ScanResultMessage result, List<ObjectType> pendingDerived) {
+	private String resolveSourceContentType(ScanResultMessage result) {
 		String fromResult = blankToNull(result.contentType());
 		if (fromResult != null) {
 			return fromResult;
 		}
-		return pendingDerived.isEmpty() ? null : blankToNull(pendingDerived.get(0).contentType());
+		return objectRepository.findTypeByJobId(result.jobId())
+				.map(ObjectType::contentType)
+				.map(VirusScanResultService::blankToNull)
+				.orElse(null);
 	}
 
 	private static int extractPositiveIntMetadata(Map<String, Object> metadata, String key, int fallback) {

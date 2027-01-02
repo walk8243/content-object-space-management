@@ -101,7 +101,8 @@ public final class GcpIamStorageSignedUrlSigner implements StorageSignedUrlSigne
 		if (token.isBlank()) {
 			throw new IllegalStateException("Metadata server token response missing access_token");
 		}
-		long expiresInSeconds = Math.max(60L, root.path("expires_in").asLong(300L));
+		long rawExpiresIn = root.path("expires_in").asLong(300L);
+		long expiresInSeconds = rawExpiresIn <= 0L ? 300L : rawExpiresIn;
 		Instant refreshAt = now.plusSeconds(expiresInSeconds).minus(TOKEN_REFRESH_MARGIN);
 		if (!refreshAt.isAfter(now)) {
 			refreshAt = now.plusSeconds(Math.max(1L, expiresInSeconds / 2L));

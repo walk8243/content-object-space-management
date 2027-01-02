@@ -53,7 +53,7 @@ public final class ImmutableStorageKeyParser {
 			return Optional.empty();
 		}
 		String filename = segments[4];
-		if (filename.isEmpty() || !filename.equals(filename.trim()) || ".".equals(filename)) {
+		if (filename.isEmpty() || !filename.equals(filename.strip()) || ".".equals(filename)) {
 			return Optional.empty();
 		}
 

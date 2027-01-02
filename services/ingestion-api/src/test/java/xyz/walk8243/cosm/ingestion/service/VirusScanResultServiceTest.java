@@ -118,6 +118,18 @@ class VirusScanResultServiceTest {
 		assertEquals(THUMB_JOB_ID, okOutbox.get(0).jobId());
 		assertEquals(THUMB_JOB_ID.toString(), okOutbox.get(0).attributes().get("jobId"));
 		assertTrue(okOutbox.get(0).payload().contains(VERIFIED_BUCKET));
+
+		// When ScanResultMessage.contentType is null, sourceContentType must fall back to the original type (not thumbnail_png).
+		List<String> jpegOps = new ArrayList<>();
+		List<OutboxEvent> jpegOutbox = new ArrayList<>();
+		CosmObjectRepository jpegRepo = stubRepo(jpegOps, 1, 1, ObjectStatus.QUARANTINED, "image/jpeg");
+		VirusScanResultService jpegService =
+				new VirusScanResultService(jpegRepo, stubOutboxRepo(jpegOutbox), objectMapper, properties());
+		jpegService.applyScanResult(new ScanResultMessage(
+				ORIGINAL_JOB_ID, SPACE_ID, OBJECT_ID, VERIFIED_BUCKET, VALID_KEY,
+				"clean", null, 100L, null, null, null, Instant.now()));
+		assertEquals(1, jpegOutbox.size());
+		assertEquals("image/jpeg", objectMapper.readTree(jpegOutbox.get(0).payload()).path("sourceContentType").asString());
 	}
 
 	private CosmObjectRepository stubRepo(
@@ -126,8 +138,29 @@ class VirusScanResultServiceTest {
 			int originalRows,
 			ObjectStatus existingStatus
 	) {
+		return stubRepo(ops, activeRows, originalRows, existingStatus, "image/png");
+	}
+
+	private CosmObjectRepository stubRepo(
+			List<String> ops,
+			int activeRows,
+			int originalRows,
+			ObjectStatus existingStatus,
+			String originalContentType
+	) {
 		Instant now = Instant.parse("2026-12-30T00:00:00Z");
 		return new CosmObjectRepository(null, objectMapper) {
+			@Override
+			public Optional<ObjectType> findTypeByJobId(UUID jobId) {
+				if (ORIGINAL_JOB_ID.equals(jobId)) {
+					return Optional.of(new ObjectType(
+							UUID.randomUUID(), OBJECT_ID, "original", ORIGINAL_JOB_ID,
+							ConversionStatus.READY, VERIFIED_BUCKET, VALID_KEY, "photo.jpg",
+							originalContentType, 100L, null, Map.of(), now, now
+					));
+				}
+				return Optional.empty();
+			}
 			@Override
 			public int markObjectActiveFromQuarantined(UUID spaceId, UUID objectId) {
 				ops.add("markObjectActiveFromQuarantined");
