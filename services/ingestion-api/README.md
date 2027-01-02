@@ -14,8 +14,7 @@ Spring Boot 4.2.1 / Java 25 (LTS) / Gradle（Kotlin DSL + Wrapper）で構築し
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/spaces` | Space 一覧取得（初期シード `00000000-0000-0000-0000-000000000001` および `maxStorageBytes` を含む） |
 | `POST` | `/api/v1/spaces` | Space 新規作成（`slug`, `name`, 任意の `maxStorageBytes`［`null` または未指定は無制限、最大 `9007199254740991` バイト］）。成功時は `201 Created`（`Location: /api/v1/spaces/{id}`）、不正入力・不正 JSON は `400 Bad Request`、`slug` 重複時は `409 Conflict`、非対応 Content-Type は `415 Unsupported Media Type` |
-| `POST` | `/api/v1/spaces/{spaceId}/objects/upload-sessions` | Quarantine バケット向け V4 署名付き `PUT` URL 発行（`filename`, `contentType`, `sizeBytes` を検証し、`objects.status='quarantined'`・`object_types` を `pending` で保存。この時点では Outbox 変換ジョブ未発行）。成功時は `201 Created`（`Location: /api/v1/spaces/{spaceId}/objects/{objectId}`） |
-| `POST` | `/api/v1/spaces/{spaceId}/objects` | 画像マルチパートアップロード（Phase 1 後方互換、`#67` 切替まで維持） |
+| `POST` | `/api/v1/spaces/{spaceId}/objects/upload-sessions` | Quarantine バケット向け V4 署名付き `PUT` URL 発行（`filename`, `contentType`, `sizeBytes` を検証し、`objects.status='quarantined'`・`object_types` を `pending` で保存。この時点では Outbox 変換ジョブ未発行）。成功時は `201 Created`（`Location: /api/v1/spaces/{spaceId}/objects/{objectId}`）。旧マルチパート `POST /api/v1/spaces/{spaceId}/objects` は廃止済み（`405 Method Not Allowed`） |
 | `GET` | `/api/v1/spaces/{spaceId}/objects` | Space 内の Object 一覧（紐づく `types` 配列込み、`created_at DESC`） |
 | `GET` | `/api/v1/spaces/{spaceId}/objects/{objectId}` | Object 詳細（紐づく `types` 配列込み） |
 | `GET` | `/actuator/health` / `/liveness` / `/readiness` | ヘルスチェック（Actuator の Web 公開は `health` のみ） |
@@ -38,7 +37,7 @@ Spring Boot 4.2.1 / Java 25 (LTS) / Gradle（Kotlin DSL + Wrapper）で構築し
 | `SPRING_DATASOURCE_USERNAME` | `cosm` | PostgreSQL ユーザー名 |
 | `SPRING_DATASOURCE_PASSWORD` | `cosm_local_dev` | PostgreSQL パスワード |
 | `GCP_PROJECT_ID` | `cosm-local` | Cloud Pub/Sub プロジェクト ID |
-| `STORAGE_EMULATOR_HOST` | `https://storage.googleapis.com` | Cloud Storage エンドポイント（エミュレータ例: `http://localhost:4443`） |
+| `STORAGE_EMULATOR_HOST` | `https://storage.googleapis.com` | Cloud Storage エンドポイント参照設定（Ingestion API はオブジェクト直接 Read/Write を行わず、署名付き URL 発行には `GCS_PUBLIC_BASE_URL` / IAM `signBlob` を使用） |
 | `GCS_PUBLIC_BASE_URL` | `http://localhost:4443` | ブラウザ・ホスト到達用の公開 Cloud Storage ベース URL（`fake-gcs-server` の `-public-host` と一致） |
 | `GCS_BUCKET_QUARANTINE` | `cosm-quarantine-local` | 隔離（Quarantine）バケット名（Verified と同一値不可） |
 | `GCS_BUCKET_VERIFIED` | `cosm-verified-local` | 本番（Verified）バケット名 |
@@ -111,5 +110,5 @@ docker stop cosm-ingestion-api-test
 
 - DB スキーマは Flyway（`V1__init_cosm_schema.sql`, `V2__create_outbox_events.sql`, `V3__add_space_max_storage_bytes.sql`, `V4__add_quarantined_object_lifecycle.sql`）で起動時に自動適用されます。
 - Actuator の Web 公開は `health` のみに限定し、GKE プローブ向けに `management.endpoint.health.probes.enabled: true` を有効化しています。
-- Cloud Storage へのアップロードは、`fake-gcs-server` のリダイレクトホスト不整合を避けるため JSON API v1 Simple Media Upload（`uploadType=media`）を使用します。
+- Cloud Storage への画像本体アップロードは、ブラウザから Quarantine 向け V4 署名付き `PUT` URL へ直接送信します（Ingestion API はオブジェクトの直接 Read/Write を行いません）。
 - 実行可能 JAR を一意に出力するため、`plain.jar` の生成は無効化（`tasks.named<Jar>("jar") { enabled = false }`）しています。

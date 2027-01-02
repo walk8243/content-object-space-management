@@ -25,7 +25,7 @@ Docker Compose v2 を用いて、COSM のローカル開発に必要な GCP マ�
 
 | サービス | 技術スタック | デフォルトポート | 主な接続先・責務（`AGENTS.md` 準拠） |
 | :--- | :--- | :--- | :--- |
-| `ingestion-api` | Spring Boot 4.x / Java 25 | `8080` | Cloud SQL (PostgreSQL) Write・Cloud Storage (Verified)・Cloud Pub/Sub（Flyway 自動適用） |
+| `ingestion-api` | Spring Boot 4.x / Java 25 | `8080` | Cloud SQL (PostgreSQL) Write・Quarantine 向け V4 署名付き URL 発行・Cloud Pub/Sub（Flyway 自動適用、GCS 本体直接操作なし） |
 | `conversion-worker` | Rust | `8081` | Cloud Storage (Verified)・Cloud Pub/Sub のみ（**DB・Quarantine バケット非接続**） |
 | `virus-scan-worker` | Rust | `8083` | Cloud Storage (Quarantine / Verified)・Cloud Pub/Sub・`clamav:3310` のみ（**DB 非接続**） |
 | `distribution-service` | Bun / TypeScript | `8082` | Read 専用 Cloud SQL (PostgreSQL)・Cloud Storage (Verified) のみ（`ingestion-api` healthy 後起動） |
@@ -184,9 +184,9 @@ powershell -ExecutionPolicy Bypass -File infra/local/scripts/smoke-test.ps1
 8. Quarantine 限定 `OBJECT_FINALIZE` 通知検証: Quarantine バケットへの XML API `PUT` で `cosm-quarantine-events` に `OBJECT_FINALIZE` が配信されること、`DELETE` および Verified バケットへの `PUT` では通知が発火しないこと
 9. ホスト公開ポート到達性（PostgreSQL ポートバインド、Cloud Storage / Cloud Pub/Sub HTTP エンドポイント、`clamd` 公開ポート疎通）
 
-## 最小 E2E 自動スモークテスト（`--profile app`）
+## 5 サービス横断 E2E 自動スモークテスト（`--profile app`）
 
-インフラ基盤 + 5 サービスを隔離プロジェクト（デフォルト: `cosm-local-e2e-<pid>`、非衝突ポート `25432` / `24443` / `28085` / `23310` / `28080` / `28081` / `28082` / `28083` / `23000`）で一括起動し、`clamav`・`virus-scan-worker` を含む全サービスの `healthy` 到達・`/health` 応答確認と、現行の「画像アップロード → 非同期 `thumbnail_png` 変換 → `ready` 反映 → Read 専用配信検証（`405` 含む）→ 元画像/サムネイル PNG 寸法検証（`640x480` / `320x240`）」までを自動検証します（署名付き URL / Quarantine スキャン経路への E2E 切替は `#67` で実施）。終了時は成否にかかわらず `--profile app down -v --remove-orphans --rmi local`（`E2E_NO_BUILD=1` 指定時は `--rmi local` 省略）でクリーンアップします。
+インフラ基盤 + 5 サービスを隔離プロジェクト（デフォルト: `cosm-local-e2e-<pid>`、非衝突ポート `25432` / `24443` / `28085` / `23310` / `28080` / `28081` / `28082` / `28083` / `23000`）で一括起動し、`clamav`・`virus-scan-worker` を含む全サービスの `healthy` 到達・`/health` 応答確認、旧マルチパート廃止（`405`）・Read 専用防御（`405`）に加え、① 正常 PNG（`640x480`）の署名付き URL 直接 `PUT` → 実機 `clamd` Clean 判定 → Quarantine 削除 & Verified 移動 → サムネイル変換 → Distribution Service / Web UI プロキシ `200 OK` 配信、② メモリ上動的生成 68 バイト EICAR（ファイル書き出しなし）の直接 `PUT` → 実機 `clamd` Infected 検知 → Quarantine 即時削除 & Verified 不在 → `rejected` / `failed` 収束 → 配信 `404` 遮断、の両シナリオを自動検証します。終了時は成否にかかわらず `--profile app down -v --remove-orphans --rmi local`（`E2E_NO_BUILD=1` 指定時は `--rmi local` 省略）でクリーンアップします。
 
 GitHub Actions CI（[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) の `e2e-smoke` ジョブ）でも、5 サービス（`apps/web`, `services/ingestion-api`, `services/conversion-worker`, `services/virus-scan-worker`, `services/distribution-service`）・`infra/local/**`・CI 定義（`.github/workflows/ci.yml`, `.github/actions/**`）の変更を含む PR・`main` への push・手動実行（`workflow_dispatch`）時に、各サービス検証および `infra-local` ジョブの完了（成功またはスキップ）後に段階実行されます。CI 上では `E2E_COMPOSE_PROJECT_NAME=cosm-local-e2e-ci` を固定し、Buildx GitHub Actions キャッシュ（`type=gha,scope=<service>`）から 5 サービスのイメージをロードしたうえで、`E2E_NO_BUILD=1`（`--no-build` 明示）で `sh infra/local/scripts/e2e-smoke-test.sh` を実行します（ドキュメントのみの変更 PR ではスキップされます）。
 
