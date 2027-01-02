@@ -51,8 +51,11 @@ import xyz.walk8243.cosm.ingestion.service.OutboxRelayService;
 		properties = {
 				"cosm.pubsub.results-poller.enabled=false",
 				"cosm.pubsub.jobs-dlq-poller.enabled=false",
+				"cosm.pubsub.scan-results-poller.enabled=false",
+				"cosm.pubsub.quarantine-dlq-poller.enabled=false",
 				"cosm.pubsub.outbox-poller.enabled=false",
 				"cosm.pubsub.outbox-cleanup.enabled=false",
+				"cosm.upload.expired-session-cleaner.enabled=false",
 				"cosm.pubsub.outbox-poller.max-attempts=3",
 				"cosm.pubsub.outbox-poller.initial-backoff-ms=1000",
 				"cosm.pubsub.outbox-poller.max-backoff-ms=10000",

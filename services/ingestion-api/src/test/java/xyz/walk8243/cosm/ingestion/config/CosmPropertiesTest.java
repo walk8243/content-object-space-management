@@ -87,4 +87,42 @@ class CosmPropertiesTest {
 				true, 2_000L, -5));
 	}
 
+	@Test
+	void validatesStorageBucketsSignedUrlModeTtlAndGracePeriodInvariant() {
+		CosmProperties.StorageProperties defaults =
+				new CosmProperties.StorageProperties("http://127.0.0.1:4443", "cosm-verified-local");
+		assertEquals("cosm-quarantine-local", defaults.quarantineBucket());
+		assertEquals("emulator", defaults.signedUrlMode());
+		assertEquals(900L, defaults.signedUrlTtlSeconds());
+		assertEquals(1_800L, defaults.uploadSessionGraceSeconds());
+
+		// Same bucket rejected
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.StorageProperties(
+				"http://127.0.0.1:4443", "http://localhost:4443", "same", "same",
+				"emulator", "", "https://iamcredentials.googleapis.com", "http://metadata.google.internal",
+				900L, 1_800L));
+
+		// Unknown signed-url mode rejected
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.StorageProperties(
+				"http://127.0.0.1:4443", "http://localhost:4443", "q", "v",
+				"invalid-mode", "", "https://iamcredentials.googleapis.com", "http://metadata.google.internal",
+				900L, 1_800L));
+
+		// TTL out of V4 bounds rejected
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.StorageProperties(
+				"http://127.0.0.1:4443", "http://localhost:4443", "q", "v",
+				"emulator", "", "https://iamcredentials.googleapis.com", "http://metadata.google.internal",
+				0L, 1_800L));
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.StorageProperties(
+				"http://127.0.0.1:4443", "http://localhost:4443", "q", "v",
+				"emulator", "", "https://iamcredentials.googleapis.com", "http://metadata.google.internal",
+				604_801L, 1_800L));
+
+		// Grace period must strictly exceed WORKER_MAX_LEASE_DURATION_SECS (600s)
+		assertThrows(IllegalArgumentException.class, () -> new CosmProperties.StorageProperties(
+				"http://127.0.0.1:4443", "http://localhost:4443", "q", "v",
+				"emulator", "", "https://iamcredentials.googleapis.com", "http://metadata.google.internal",
+				900L, CosmProperties.WORKER_MAX_LEASE_DURATION_SECONDS));
+	}
+
 }

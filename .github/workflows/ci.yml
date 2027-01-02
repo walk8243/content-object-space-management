@@ -174,6 +174,8 @@ jobs:
             -e SPRING_DATASOURCE_USERNAME=cosm
             -e SPRING_DATASOURCE_PASSWORD=cosm_local_dev
             -e COSM_PUBSUB_RESULTS_POLLER_ENABLED=false
+            -e COSM_PUBSUB_SCAN_RESULTS_POLLER_ENABLED=false
+            -e COSM_PUBSUB_QUARANTINE_DLQ_POLLER_ENABLED=false
 
   conversion-worker:
     name: Conversion Worker (Rust)

@@ -24,8 +24,11 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 		properties = {
 				"cosm.pubsub.results-poller.enabled=false",
 				"cosm.pubsub.jobs-dlq-poller.enabled=false",
+				"cosm.pubsub.scan-results-poller.enabled=false",
+				"cosm.pubsub.quarantine-dlq-poller.enabled=false",
 				"cosm.pubsub.outbox-poller.enabled=false",
-				"cosm.pubsub.outbox-cleanup.enabled=false"
+				"cosm.pubsub.outbox-cleanup.enabled=false",
+				"cosm.upload.expired-session-cleaner.enabled=false"
 		}
 )
 class IngestionApiApplicationTests {

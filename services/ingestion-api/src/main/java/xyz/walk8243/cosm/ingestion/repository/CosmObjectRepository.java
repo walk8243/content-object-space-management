@@ -2,7 +2,9 @@ package xyz.walk8243.cosm.ingestion.repository;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -32,8 +34,14 @@ public class CosmObjectRepository {
 
 	public void insertObjectWithTypes(CosmObject object, List<ObjectType> types) {
 		jdbcClient.sql("""
-						INSERT INTO objects (id, space_id, name, original_content_type, status, metadata, created_at, updated_at)
-						VALUES (:id, :spaceId, :name, :originalContentType, :status, CAST(:metadata AS jsonb), :createdAt, :updatedAt)
+						INSERT INTO objects (
+							id, space_id, name, original_content_type, status, metadata,
+							upload_expires_at, created_at, updated_at
+						)
+						VALUES (
+							:id, :spaceId, :name, :originalContentType, :status, CAST(:metadata AS jsonb),
+							:uploadExpiresAt, :createdAt, :updatedAt
+						)
 						""")
 				.param("id", object.id())
 				.param("spaceId", object.spaceId())
@@ -41,8 +49,9 @@ public class CosmObjectRepository {
 				.param("originalContentType", object.originalContentType())
 				.param("status", object.status().value())
 				.param("metadata", toJson(object.metadata()))
-				.param("createdAt", OffsetDateTime.from(object.createdAt().atOffset(java.time.ZoneOffset.UTC)))
-				.param("updatedAt", OffsetDateTime.from(object.updatedAt().atOffset(java.time.ZoneOffset.UTC)))
+				.param("uploadExpiresAt", toOffsetDateTime(object.uploadExpiresAt()))
+				.param("createdAt", toOffsetDateTime(object.createdAt()))
+				.param("updatedAt", toOffsetDateTime(object.updatedAt()))
 				.update();
 
 		for (ObjectType type : types) {
@@ -78,7 +87,8 @@ public class CosmObjectRepository {
 
 	public List<CosmObject> findBySpaceId(UUID spaceId) {
 		List<ObjectRow> objectRows = jdbcClient.sql("""
-						SELECT id, space_id, name, original_content_type, status, metadata, created_at, updated_at
+						SELECT id, space_id, name, original_content_type, status, metadata,
+						       upload_expires_at, created_at, updated_at
 						FROM objects
 						WHERE space_id = :spaceId
 						ORDER BY created_at DESC, id DESC
@@ -101,7 +111,8 @@ public class CosmObjectRepository {
 
 	public Optional<CosmObject> findBySpaceIdAndObjectId(UUID spaceId, UUID objectId) {
 		Optional<ObjectRow> objectRow = jdbcClient.sql("""
-						SELECT id, space_id, name, original_content_type, status, metadata, created_at, updated_at
+						SELECT id, space_id, name, original_content_type, status, metadata,
+						       upload_expires_at, created_at, updated_at
 						FROM objects
 						WHERE space_id = :spaceId AND id = :objectId
 						""")
@@ -191,6 +202,171 @@ public class CosmObjectRepository {
 				.update();
 	}
 
+	public Optional<ObjectStatus> findObjectStatus(UUID spaceId, UUID objectId) {
+		return jdbcClient.sql("""
+						SELECT status
+						FROM objects
+						WHERE space_id = :spaceId AND id = :objectId
+						""")
+				.param("spaceId", spaceId)
+				.param("objectId", objectId)
+				.query((rs, rowNum) -> ObjectStatus.fromValue(rs.getString("status")))
+				.optional();
+	}
+
+	public int markObjectActiveFromQuarantined(UUID spaceId, UUID objectId) {
+		return jdbcClient.sql("""
+						UPDATE objects
+						SET status = 'active',
+						    upload_expires_at = NULL,
+						    updated_at = NOW()
+						WHERE id = :objectId
+						  AND space_id = :spaceId
+						  AND status = 'quarantined'
+						""")
+				.param("objectId", objectId)
+				.param("spaceId", spaceId)
+				.update();
+	}
+
+	public int markObjectRejectedFromQuarantined(UUID spaceId, UUID objectId) {
+		return jdbcClient.sql("""
+						UPDATE objects
+						SET status = 'rejected',
+						    upload_expires_at = NULL,
+						    updated_at = NOW()
+						WHERE id = :objectId
+						  AND space_id = :spaceId
+						  AND status = 'quarantined'
+						""")
+				.param("objectId", objectId)
+				.param("spaceId", spaceId)
+				.update();
+	}
+
+	public int markObjectRejectedOnInconsistentClean(UUID spaceId, UUID objectId) {
+		return jdbcClient.sql("""
+						UPDATE objects
+						SET status = 'rejected',
+						    upload_expires_at = NULL,
+						    updated_at = NOW()
+						WHERE id = :objectId
+						  AND space_id = :spaceId
+						  AND status = 'active'
+						""")
+				.param("objectId", objectId)
+				.param("spaceId", spaceId)
+				.update();
+	}
+
+	public int markOriginalTypeReadyFromPending(
+			UUID objectId,
+			UUID originalJobId,
+			String verifiedBucket,
+			String objectKey,
+			String contentType,
+			Long sizeBytes
+	) {
+		return jdbcClient.sql("""
+						UPDATE object_types
+						SET status = 'ready',
+						    storage_bucket = :verifiedBucket,
+						    storage_object_key = :objectKey,
+						    content_type = COALESCE(:contentType, content_type),
+						    size_bytes = COALESCE(:sizeBytes, size_bytes),
+						    error_message = NULL,
+						    updated_at = NOW()
+						WHERE object_id = :objectId
+						  AND job_id = :originalJobId
+						  AND type_name = 'original'
+						  AND status = 'pending'
+						""")
+				.param("objectId", objectId)
+				.param("originalJobId", originalJobId)
+				.param("verifiedBucket", verifiedBucket)
+				.param("objectKey", objectKey)
+				.param("contentType", contentType)
+				.param("sizeBytes", sizeBytes)
+				.update();
+	}
+
+	public List<ObjectType> findPendingDerivedTypesByObjectId(UUID objectId) {
+		return jdbcClient.sql("""
+						SELECT id, object_id, type_name, job_id, status, storage_bucket,
+						       storage_object_key, filename, content_type, size_bytes, error_message,
+						       metadata, created_at, updated_at
+						FROM object_types
+						WHERE object_id = :objectId
+						  AND type_name <> 'original'
+						  AND status = 'pending'
+						ORDER BY created_at ASC, type_name ASC
+						""")
+				.param("objectId", objectId)
+				.query(this::mapObjectType)
+				.list();
+	}
+
+	public int markUnfinalizedTypesFailedByObjectId(UUID objectId, String errorMessage) {
+		return jdbcClient.sql("""
+						UPDATE object_types
+						SET status = 'failed',
+						    storage_object_key = NULL,
+						    error_message = :errorMessage,
+						    updated_at = NOW()
+						WHERE object_id = :objectId
+						  AND status NOT IN ('ready', 'failed')
+						""")
+				.param("objectId", objectId)
+				.param("errorMessage", errorMessage)
+				.update();
+	}
+
+	public List<UUID> claimAndRejectExpiredQuarantinedObjects(Instant cutoff, Instant now, int batchSize) {
+		return jdbcClient.sql("""
+						WITH expired AS (
+							SELECT id
+							FROM objects
+							WHERE status = 'quarantined'
+							  AND upload_expires_at IS NOT NULL
+							  AND upload_expires_at < :cutoff
+							ORDER BY upload_expires_at ASC
+							LIMIT :batchSize
+							FOR UPDATE SKIP LOCKED
+						)
+						UPDATE objects AS o
+						SET status = 'rejected',
+						    upload_expires_at = NULL,
+						    updated_at = :now
+						FROM expired
+						WHERE o.id = expired.id
+						RETURNING o.id
+						""")
+				.param("cutoff", toOffsetDateTime(cutoff))
+				.param("now", toOffsetDateTime(now))
+				.param("batchSize", batchSize)
+				.query((rs, rowNum) -> rs.getObject("id", UUID.class))
+				.list();
+	}
+
+	public int markUnfinalizedTypesFailedByObjectIds(List<UUID> objectIds, String errorMessage, Instant now) {
+		if (objectIds == null || objectIds.isEmpty()) {
+			return 0;
+		}
+		return jdbcClient.sql("""
+						UPDATE object_types
+						SET status = 'failed',
+						    storage_object_key = NULL,
+						    error_message = :errorMessage,
+						    updated_at = :now
+						WHERE object_id IN (:objectIds)
+						  AND status NOT IN ('ready', 'failed')
+						""")
+				.param("objectIds", objectIds)
+				.param("errorMessage", errorMessage)
+				.param("now", toOffsetDateTime(now))
+				.update();
+	}
+
 	private Map<UUID, List<ObjectType>> fetchTypesByObjectIds(List<UUID> objectIds) {
 		if (objectIds.isEmpty()) {
 			return Map.of();
@@ -215,6 +391,7 @@ public class CosmObjectRepository {
 	}
 
 	private ObjectRow mapObjectRow(ResultSet rs, int rowNum) throws SQLException {
+		OffsetDateTime uploadExpiresAt = rs.getObject("upload_expires_at", OffsetDateTime.class);
 		return new ObjectRow(
 				rs.getObject("id", UUID.class),
 				rs.getObject("space_id", UUID.class),
@@ -222,6 +399,7 @@ public class CosmObjectRepository {
 				rs.getString("original_content_type"),
 				ObjectStatus.fromValue(rs.getString("status")),
 				fromJson(rs.getString("metadata")),
+				uploadExpiresAt == null ? null : uploadExpiresAt.toInstant(),
 				rs.getObject("created_at", OffsetDateTime.class).toInstant(),
 				rs.getObject("updated_at", OffsetDateTime.class).toInstant()
 		);
@@ -258,6 +436,10 @@ public class CosmObjectRepository {
 		return Collections.unmodifiableMap(objectMapper.readValue(json, MAP_TYPE_REF));
 	}
 
+	private static OffsetDateTime toOffsetDateTime(Instant instant) {
+		return instant == null ? null : OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
+	}
+
 	private record ObjectRow(
 			UUID id,
 			UUID spaceId,
@@ -265,12 +447,14 @@ public class CosmObjectRepository {
 			String originalContentType,
 			ObjectStatus status,
 			Map<String, Object> metadata,
-			java.time.Instant createdAt,
-			java.time.Instant updatedAt
+			Instant uploadExpiresAt,
+			Instant createdAt,
+			Instant updatedAt
 	) {
 
 		CosmObject toDomain(List<ObjectType> types) {
-			return new CosmObject(id, spaceId, name, originalContentType, status, metadata, createdAt, updatedAt, types);
+			return new CosmObject(
+					id, spaceId, name, originalContentType, status, metadata, createdAt, updatedAt, uploadExpiresAt, types);
 		}
 
 	}

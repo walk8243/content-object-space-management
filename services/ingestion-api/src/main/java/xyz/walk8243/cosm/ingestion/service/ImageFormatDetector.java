@@ -66,6 +66,68 @@ public final class ImageFormatDetector {
 		throw new UnsupportedMediaFormatException("Only JPEG, PNG, and WebP images are supported");
 	}
 
+	public static ImageFormat fromDeclaredContentType(String rawContentType) {
+		if (rawContentType == null || rawContentType.isBlank()) {
+			throw new BadRequestException("contentType must be a non-empty string");
+		}
+		String essence = rawContentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+		if (essence.isEmpty()) {
+			throw new BadRequestException("contentType must be a non-empty string");
+		}
+		return switch (essence) {
+			case "image/jpeg" -> ImageFormat.JPEG;
+			case "image/png" -> ImageFormat.PNG;
+			case "image/webp" -> ImageFormat.WEBP;
+			default -> throw new UnsupportedMediaFormatException(
+					"Only image/jpeg, image/png, and image/webp content types are supported");
+		};
+	}
+
+	public static String validateAndSanitizeSessionFilename(String rawFilename, ImageFormat format) {
+		if (rawFilename == null || rawFilename.isBlank()) {
+			throw new BadRequestException("filename must be a non-empty string");
+		}
+		if (rawFilename.codePoints().anyMatch(Character::isISOControl)) {
+			throw new BadRequestException("filename must not contain control characters");
+		}
+
+		String base = rawFilename.replace('\\', '/');
+		int lastSlash = base.lastIndexOf('/');
+		if (lastSlash >= 0) {
+			base = base.substring(lastSlash + 1);
+		}
+		base = base.trim();
+		while (base.startsWith(".")) {
+			base = base.substring(1);
+		}
+		while (base.endsWith(".")) {
+			base = base.substring(0, base.length() - 1);
+		}
+		if (base.isBlank()) {
+			throw new BadRequestException("filename must contain a valid basename");
+		}
+
+		int lastDot = base.lastIndexOf('.');
+		if (lastDot > 0) {
+			String rawExt = base.substring(lastDot + 1);
+			if (!VALID_EXTENSION.matcher(rawExt).matches()) {
+				throw new BadRequestException("filename has an invalid extension");
+			}
+			String lowerExt = rawExt.toLowerCase(Locale.ROOT);
+			boolean matches = switch (format) {
+				case JPEG -> "jpg".equals(lowerExt) || "jpeg".equals(lowerExt);
+				case PNG -> "png".equals(lowerExt);
+				case WEBP -> "webp".equals(lowerExt);
+			};
+			if (!matches) {
+				throw new BadRequestException(
+						"filename extension '." + lowerExt + "' does not match contentType '" + format.contentType() + "'");
+			}
+		}
+
+		return sanitizeFilename(base, format);
+	}
+
 	public static String sanitizeFilename(String rawFilename, ImageFormat format) {
 		String fallback = "original." + format.extension();
 		if (rawFilename == null || rawFilename.isBlank()) {

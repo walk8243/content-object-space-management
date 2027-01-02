@@ -14,7 +14,7 @@ spring:
   task:
     scheduling:
       pool:
-        size: 4
+        size: 8
 
 server:
   shutdown: graceful
@@ -35,14 +35,28 @@ cosm:
   gcp-project-id: ${GCP_PROJECT_ID:cosm-local}
   storage:
     base-url: ${STORAGE_EMULATOR_HOST:https://storage.googleapis.com}
+    public-base-url: ${GCS_PUBLIC_BASE_URL:http://localhost:${GCS_PORT:4443}}
+    quarantine-bucket: ${GCS_BUCKET_QUARANTINE:cosm-quarantine-local}
     verified-bucket: ${GCS_BUCKET_VERIFIED:cosm-verified-local}
+    signed-url-mode: ${COSM_STORAGE_SIGNED_URL_MODE:emulator}
+    service-account-email: ${COSM_STORAGE_SIGNING_SERVICE_ACCOUNT_EMAIL:}
+    iam-credentials-base-url: ${COSM_STORAGE_IAM_CREDENTIALS_BASE_URL:https://iamcredentials.googleapis.com}
+    metadata-server-base-url: ${COSM_STORAGE_METADATA_SERVER_BASE_URL:http://metadata.google.internal}
+    signed-url-ttl-seconds: ${COSM_UPLOAD_SIGNED_URL_TTL_SECONDS:900}
+    upload-session-grace-seconds: ${COSM_UPLOAD_SESSION_GRACE_SECONDS:1800}
   upload:
     max-size-bytes: 10485760
+    expired-session-cleaner:
+      enabled: ${COSM_UPLOAD_EXPIRED_SESSION_CLEANER_ENABLED:true}
+      fixed-delay-ms: ${COSM_UPLOAD_EXPIRED_SESSION_CLEANER_DELAY_MS:60000}
+      batch-size: ${COSM_UPLOAD_EXPIRED_SESSION_CLEANER_BATCH_SIZE:100}
   pubsub:
     base-url: ${PUBSUB_EMULATOR_HOST:https://pubsub.googleapis.com}
     conversion-jobs-topic: ${PUBSUB_TOPIC_CONVERSION_JOBS:cosm-conversion-jobs}
     conversion-results-subscription: ${PUBSUB_SUBSCRIPTION_CONVERSION_RESULTS:cosm-conversion-results-ingestion}
     conversion-jobs-dlq-subscription: ${PUBSUB_SUBSCRIPTION_CONVERSION_JOBS_DLQ:cosm-conversion-jobs-dlq-ingestion}
+    scan-results-subscription: ${PUBSUB_SUBSCRIPTION_SCAN_RESULTS:cosm-scan-results-ingestion}
+    quarantine-events-dlq-subscription: ${PUBSUB_SUBSCRIPTION_QUARANTINE_EVENTS_DLQ:cosm-quarantine-events-dlq-ingestion}
     results-poller:
       enabled: ${COSM_PUBSUB_RESULTS_POLLER_ENABLED:true}
       fixed-delay-ms: ${COSM_PUBSUB_RESULTS_POLLER_DELAY_MS:1000}
@@ -51,6 +65,14 @@ cosm:
       enabled: ${COSM_PUBSUB_JOBS_DLQ_POLLER_ENABLED:true}
       fixed-delay-ms: ${COSM_PUBSUB_JOBS_DLQ_POLLER_DELAY_MS:2000}
       max-messages: ${COSM_PUBSUB_JOBS_DLQ_POLLER_MAX_MESSAGES:10}
+    scan-results-poller:
+      enabled: ${COSM_PUBSUB_SCAN_RESULTS_POLLER_ENABLED:true}
+      fixed-delay-ms: ${COSM_PUBSUB_SCAN_RESULTS_POLLER_DELAY_MS:1000}
+      max-messages: ${COSM_PUBSUB_SCAN_RESULTS_POLLER_MAX_MESSAGES:10}
+    quarantine-dlq-poller:
+      enabled: ${COSM_PUBSUB_QUARANTINE_DLQ_POLLER_ENABLED:true}
+      fixed-delay-ms: ${COSM_PUBSUB_QUARANTINE_DLQ_POLLER_DELAY_MS:2000}
+      max-messages: ${COSM_PUBSUB_QUARANTINE_DLQ_POLLER_MAX_MESSAGES:10}
     outbox-poller:
       enabled: ${COSM_PUBSUB_OUTBOX_POLLER_ENABLED:true}
       fixed-delay-ms: ${COSM_PUBSUB_OUTBOX_POLLER_DELAY_MS:500}

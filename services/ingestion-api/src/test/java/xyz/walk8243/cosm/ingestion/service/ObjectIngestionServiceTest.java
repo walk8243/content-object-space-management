@@ -24,6 +24,9 @@ import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 import xyz.walk8243.cosm.ingestion.config.CosmProperties;
 import xyz.walk8243.cosm.ingestion.domain.CosmObject;
+import xyz.walk8243.cosm.ingestion.domain.CreateUploadSessionRequest;
+import xyz.walk8243.cosm.ingestion.domain.CreateUploadSessionResponse;
+import xyz.walk8243.cosm.ingestion.domain.ObjectStatus;
 import xyz.walk8243.cosm.ingestion.domain.ObjectType;
 import xyz.walk8243.cosm.ingestion.domain.OutboxEvent;
 import xyz.walk8243.cosm.ingestion.domain.OutboxStatus;
@@ -31,7 +34,9 @@ import xyz.walk8243.cosm.ingestion.domain.Space;
 import xyz.walk8243.cosm.ingestion.repository.CosmObjectRepository;
 import xyz.walk8243.cosm.ingestion.repository.OutboxEventRepository;
 import xyz.walk8243.cosm.ingestion.repository.SpaceRepository;
+import xyz.walk8243.cosm.ingestion.storage.EmulatorStorageSignedUrlSigner;
 import xyz.walk8243.cosm.ingestion.storage.StorageClient;
+import xyz.walk8243.cosm.ingestion.storage.StorageSignedUrlSigner;
 
 class ObjectIngestionServiceTest {
 
@@ -86,10 +91,12 @@ class ObjectIngestionServiceTest {
 			}
 		};
 		StorageClient storageClient = new RecordingStorageClient(operations, false);
+		StorageSignedUrlSigner signer = new EmulatorStorageSignedUrlSigner(
+				"cosm-quarantine-local", "http://localhost:4443", "");
 		TransactionTemplate txTemplate = new TransactionTemplate(new CountingTransactionManager(txCount, operations));
 
 		ObjectIngestionService service = new ObjectIngestionService(
-				spaceRepository, objectRepository, outboxEventRepository, storageClient, objectMapper, txTemplate,
+				spaceRepository, objectRepository, outboxEventRepository, storageClient, signer, objectMapper, txTemplate,
 				testProperties());
 
 		CosmObject created = service.uploadImage(SPACE_ID, "sample.png", MINIMAL_PNG);
@@ -173,9 +180,53 @@ class ObjectIngestionServiceTest {
 			}
 		};
 		TransactionTemplate txTemplate = new TransactionTemplate(new CountingTransactionManager(new AtomicInteger(), operations));
+		StorageSignedUrlSigner signer = new EmulatorStorageSignedUrlSigner(
+				"cosm-quarantine-local", "http://localhost:4443", "");
 		return new ObjectIngestionService(
-				spaceRepository, objectRepository, outboxEventRepository, storageClient, objectMapper, txTemplate,
+				spaceRepository, objectRepository, outboxEventRepository, storageClient, signer, objectMapper, txTemplate,
 				testProperties());
+	}
+
+	@Test
+	void createsQuarantinedUploadSessionWithoutInsertingOutboxEvent() {
+		List<String> operations = new ArrayList<>();
+		AtomicReference<CosmObject> savedObj = new AtomicReference<>();
+		AtomicInteger outboxInserts = new AtomicInteger(0);
+
+		SpaceRepository spaceRepository = new StubSpaceRepository();
+		CosmObjectRepository objectRepository = new CosmObjectRepository(null, objectMapper) {
+			@Override
+			public void insertObjectWithTypes(CosmObject object, List<ObjectType> types) {
+				operations.add("insertObjectWithTypes");
+				savedObj.set(object);
+			}
+		};
+		OutboxEventRepository outboxEventRepository = new OutboxEventRepository(null, objectMapper) {
+			@Override
+			public void insert(OutboxEvent event) {
+				outboxInserts.incrementAndGet();
+			}
+		};
+		StorageClient storageClient = new RecordingStorageClient(operations, false);
+		StorageSignedUrlSigner signer = new EmulatorStorageSignedUrlSigner(
+				"cosm-quarantine-local", "http://localhost:24443", "");
+		TransactionTemplate txTemplate = new TransactionTemplate(
+				new CountingTransactionManager(new AtomicInteger(), operations));
+
+		ObjectIngestionService service = new ObjectIngestionService(
+				spaceRepository, objectRepository, outboxEventRepository, storageClient, signer, objectMapper, txTemplate,
+				testProperties());
+
+		CreateUploadSessionResponse session = service.createUploadSession(
+				SPACE_ID, new CreateUploadSessionRequest("photo.png", "image/png", 124_560L));
+
+		assertEquals("quarantined", session.status());
+		assertEquals("PUT", session.upload().method());
+		assertTrue(session.upload().url().startsWith("http://localhost:24443/cosm-quarantine-local/"));
+		assertEquals("124560,124560", session.upload().requiredHeaders().get("X-Goog-Content-Length-Range"));
+		assertEquals(0, outboxInserts.get(), "Upload session must NOT insert outbox_events before scan passes");
+		assertEquals(ObjectStatus.QUARANTINED, savedObj.get().status());
+		assertNotNull(savedObj.get().uploadExpiresAt());
 	}
 
 	private static final class StubSpaceRepository extends SpaceRepository {
