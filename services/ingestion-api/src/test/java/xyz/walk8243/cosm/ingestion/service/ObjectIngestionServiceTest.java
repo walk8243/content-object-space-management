@@ -2,11 +2,13 @@ package xyz.walk8243.cosm.ingestion.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -19,35 +21,30 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
-import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 import xyz.walk8243.cosm.ingestion.config.CosmProperties;
+import xyz.walk8243.cosm.ingestion.domain.ConversionStatus;
 import xyz.walk8243.cosm.ingestion.domain.CosmObject;
 import xyz.walk8243.cosm.ingestion.domain.CreateUploadSessionRequest;
 import xyz.walk8243.cosm.ingestion.domain.CreateUploadSessionResponse;
 import xyz.walk8243.cosm.ingestion.domain.ObjectStatus;
 import xyz.walk8243.cosm.ingestion.domain.ObjectType;
-import xyz.walk8243.cosm.ingestion.domain.OutboxEvent;
-import xyz.walk8243.cosm.ingestion.domain.OutboxStatus;
 import xyz.walk8243.cosm.ingestion.domain.Space;
+import xyz.walk8243.cosm.ingestion.exception.BadRequestException;
+import xyz.walk8243.cosm.ingestion.exception.PayloadTooLargeException;
+import xyz.walk8243.cosm.ingestion.exception.ResourceNotFoundException;
+import xyz.walk8243.cosm.ingestion.exception.StorageUploadException;
+import xyz.walk8243.cosm.ingestion.exception.UnsupportedMediaFormatException;
 import xyz.walk8243.cosm.ingestion.repository.CosmObjectRepository;
-import xyz.walk8243.cosm.ingestion.repository.OutboxEventRepository;
 import xyz.walk8243.cosm.ingestion.repository.SpaceRepository;
 import xyz.walk8243.cosm.ingestion.storage.EmulatorStorageSignedUrlSigner;
-import xyz.walk8243.cosm.ingestion.storage.StorageClient;
 import xyz.walk8243.cosm.ingestion.storage.StorageSignedUrlSigner;
 
 class ObjectIngestionServiceTest {
 
 	private static final UUID SPACE_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
-	private static final byte[] MINIMAL_PNG = new byte[] {
-			(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-			0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-			0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-			0x08, 0x02, 0x00, 0x00, 0x00, (byte) 0x90, 0x77, 0x53,
-			(byte) 0xDE
-	};
+	private static final Instant FIXED_NOW = Instant.parse("2026-12-30T10:00:00Z");
 
 	private final ObjectMapper objectMapper = JsonMapper.builder().build();
 
@@ -71,162 +68,97 @@ class ObjectIngestionServiceTest {
 	}
 
 	@Test
-	void insertsObjectTypesAndPendingOutboxEventInSingleTransaction() {
-		List<String> operations = new ArrayList<>();
-		AtomicReference<OutboxEvent> savedOutbox = new AtomicReference<>();
-		AtomicInteger txCount = new AtomicInteger(0);
-
-		SpaceRepository spaceRepository = new StubSpaceRepository();
-		CosmObjectRepository objectRepository = new CosmObjectRepository(null, objectMapper) {
-			@Override
-			public void insertObjectWithTypes(CosmObject object, List<ObjectType> types) {
-				operations.add("insertObjectWithTypes");
-			}
-		};
-		OutboxEventRepository outboxEventRepository = new OutboxEventRepository(null, objectMapper) {
-			@Override
-			public void insert(OutboxEvent event) {
-				operations.add("insertOutbox");
-				savedOutbox.set(event);
-			}
-		};
-		StorageClient storageClient = new RecordingStorageClient(operations, false);
-		StorageSignedUrlSigner signer = new EmulatorStorageSignedUrlSigner(
-				"cosm-quarantine-local", "http://localhost:4443", "");
-		TransactionTemplate txTemplate = new TransactionTemplate(new CountingTransactionManager(txCount, operations));
-
-		ObjectIngestionService service = new ObjectIngestionService(
-				spaceRepository, objectRepository, outboxEventRepository, storageClient, signer, objectMapper, txTemplate,
-				testProperties());
-
-		CosmObject created = service.uploadImage(SPACE_ID, "sample.png", MINIMAL_PNG);
-		assertEquals(1, txCount.get());
-		assertEquals(List.of("uploadObject", "txBegin", "insertObjectWithTypes", "insertOutbox", "txCommit"), operations);
-
-		OutboxEvent outbox = savedOutbox.get();
-		assertNotNull(outbox);
-		assertEquals(OutboxStatus.PENDING, outbox.status());
-		assertEquals(ObjectIngestionService.EVENT_TYPE_CONVERSION_JOB_REQUESTED, outbox.eventType());
-		assertEquals("cosm-conversion-jobs", outbox.topic());
-		assertEquals(0, outbox.attemptCount());
-		assertEquals(7, outbox.maxAttempts());
-		assertEquals(outbox.jobId().toString(), outbox.attributes().get("jobId"));
-		assertEquals(outbox.id().toString(), outbox.attributes().get("outboxEventId"));
-		assertEquals(SPACE_ID.toString(), outbox.attributes().get("spaceId"));
-		assertEquals(created.id().toString(), outbox.attributes().get("objectId"));
-		assertEquals("thumbnail_png", outbox.attributes().get("targetType"));
-
-		JsonNode payload = objectMapper.readTree(outbox.payload());
-		assertTrue(payload.isObject());
-		assertEquals(outbox.jobId().toString(), payload.path("jobId").asString());
-		assertEquals("thumbnail_png", payload.path("targetType").asString());
-		assertEquals(320, payload.path("params").path("maxLongEdge").asInt());
-		assertEquals("png", payload.path("params").path("format").asString());
-	}
-
-	@Test
-	void compensatesGcsUploadWhenDbTransactionFailsEvenIfDeleteAlsoFails() {
-		RuntimeException originalDbFailure = new RuntimeException("simulated DB failure");
-
-		// Case 1: deleteObject succeeds -> original DB failure is propagated
-		List<String> deletedKeys = new ArrayList<>();
-		ObjectIngestionService service = buildFailingDbService(originalDbFailure, deletedKeys, false);
-		RuntimeException thrown = assertThrows(RuntimeException.class,
-				() -> service.uploadImage(SPACE_ID, "sample.png", MINIMAL_PNG));
-		assertSame(originalDbFailure, thrown);
-		assertEquals(1, deletedKeys.size());
-		assertTrue(deletedKeys.get(0).startsWith(SPACE_ID + "/"));
-		assertTrue(deletedKeys.get(0).endsWith("/sample.png"));
-
-		// Case 2: deleteObject itself throws -> original DB failure is still propagated
-		List<String> failedDeleteKeys = new ArrayList<>();
-		ObjectIngestionService serviceWithDeleteError = buildFailingDbService(originalDbFailure, failedDeleteKeys, true);
-		RuntimeException thrown2 = assertThrows(RuntimeException.class,
-				() -> serviceWithDeleteError.uploadImage(SPACE_ID, "sample.png", MINIMAL_PNG));
-		assertSame(originalDbFailure, thrown2);
-		assertEquals(1, failedDeleteKeys.size());
-	}
-
-	private ObjectIngestionService buildFailingDbService(
-			RuntimeException dbFailure,
-			List<String> deletedKeys,
-			boolean failDelete
-	) {
-		List<String> operations = new ArrayList<>();
-		SpaceRepository spaceRepository = new StubSpaceRepository();
-		CosmObjectRepository objectRepository = new CosmObjectRepository(null, objectMapper) {
-			@Override
-			public void insertObjectWithTypes(CosmObject object, List<ObjectType> types) {
-			}
-		};
-		OutboxEventRepository outboxEventRepository = new OutboxEventRepository(null, objectMapper) {
-			@Override
-			public void insert(OutboxEvent event) {
-				throw dbFailure;
-			}
-		};
-		StorageClient storageClient = new StorageClient() {
-			@Override
-			public void uploadObject(String bucket, String objectKey, String contentType, byte[] content) {
-				operations.add("uploadObject");
-			}
-
-			@Override
-			public void deleteObject(String bucket, String objectKey) {
-				deletedKeys.add(objectKey);
-				if (failDelete) {
-					throw new RuntimeException("GCS delete failed");
-				}
-			}
-		};
-		TransactionTemplate txTemplate = new TransactionTemplate(new CountingTransactionManager(new AtomicInteger(), operations));
-		StorageSignedUrlSigner signer = new EmulatorStorageSignedUrlSigner(
-				"cosm-quarantine-local", "http://localhost:4443", "");
-		return new ObjectIngestionService(
-				spaceRepository, objectRepository, outboxEventRepository, storageClient, signer, objectMapper, txTemplate,
-				testProperties());
-	}
-
-	@Test
-	void createsQuarantinedUploadSessionWithoutInsertingOutboxEvent() {
+	void createsQuarantinedUploadSessionsForSupportedFormatsAndSanitizesFilename() {
 		List<String> operations = new ArrayList<>();
 		AtomicReference<CosmObject> savedObj = new AtomicReference<>();
-		AtomicInteger outboxInserts = new AtomicInteger(0);
-
-		SpaceRepository spaceRepository = new StubSpaceRepository();
-		CosmObjectRepository objectRepository = new CosmObjectRepository(null, objectMapper) {
-			@Override
-			public void insertObjectWithTypes(CosmObject object, List<ObjectType> types) {
-				operations.add("insertObjectWithTypes");
-				savedObj.set(object);
-			}
-		};
-		OutboxEventRepository outboxEventRepository = new OutboxEventRepository(null, objectMapper) {
-			@Override
-			public void insert(OutboxEvent event) {
-				outboxInserts.incrementAndGet();
-			}
-		};
-		StorageClient storageClient = new RecordingStorageClient(operations, false);
-		StorageSignedUrlSigner signer = new EmulatorStorageSignedUrlSigner(
-				"cosm-quarantine-local", "http://localhost:24443", "");
-		TransactionTemplate txTemplate = new TransactionTemplate(
-				new CountingTransactionManager(new AtomicInteger(), operations));
+		AtomicInteger txCount = new AtomicInteger(0);
 
 		ObjectIngestionService service = new ObjectIngestionService(
-				spaceRepository, objectRepository, outboxEventRepository, storageClient, signer, objectMapper, txTemplate,
-				testProperties());
+				new StubSpaceRepository(),
+				new CosmObjectRepository(null, objectMapper) {
+					@Override
+					public void insertObjectWithTypes(CosmObject object, List<ObjectType> types) {
+						operations.add("insertObjectWithTypes");
+						savedObj.set(object);
+					}
+				},
+				new EmulatorStorageSignedUrlSigner("cosm-quarantine-local", "http://localhost:24443", ""),
+				new TransactionTemplate(new CountingTransactionManager(txCount, operations)),
+				testProperties()
+		).withClock(Clock.fixed(FIXED_NOW, ZoneOffset.UTC));
 
-		CreateUploadSessionResponse session = service.createUploadSession(
-				SPACE_ID, new CreateUploadSessionRequest("photo.png", "image/png", 124_560L));
+		CreateUploadSessionResponse pngSession = service.createUploadSession(
+				SPACE_ID, new CreateUploadSessionRequest("../../photo.png", "image/png", 124_560L));
 
-		assertEquals("quarantined", session.status());
-		assertEquals("PUT", session.upload().method());
-		assertTrue(session.upload().url().startsWith("http://localhost:24443/cosm-quarantine-local/"));
-		assertEquals("124560,124560", session.upload().requiredHeaders().get("X-Goog-Content-Length-Range"));
-		assertEquals(0, outboxInserts.get(), "Upload session must NOT insert outbox_events before scan passes");
-		assertEquals(ObjectStatus.QUARANTINED, savedObj.get().status());
-		assertNotNull(savedObj.get().uploadExpiresAt());
+		assertEquals(1, txCount.get());
+		assertEquals(List.of("txBegin", "insertObjectWithTypes", "txCommit"), operations);
+		assertEquals("quarantined", pngSession.status());
+		assertEquals("PUT", pngSession.upload().method());
+		assertTrue(pngSession.upload().url().startsWith("http://localhost:24443/cosm-quarantine-local/"));
+		assertEquals(FIXED_NOW.plusSeconds(900), pngSession.upload().expiresAt());
+		assertEquals("124560,124560", pngSession.upload().requiredHeaders().get("X-Goog-Content-Length-Range"));
+		assertEquals("image/png", pngSession.upload().requiredHeaders().get("Content-Type"));
+		assertTrue(pngSession.objectKey().endsWith("/photo.png"));
+
+		CosmObject persisted = savedObj.get();
+		assertEquals(ObjectStatus.QUARANTINED, persisted.status());
+		assertEquals(FIXED_NOW.plusSeconds(900), persisted.uploadExpiresAt());
+		assertEquals(2, persisted.types().size());
+		ObjectType orig = persisted.types().get(0);
+		ObjectType thumb = persisted.types().get(1);
+		assertEquals("original", orig.typeName());
+		assertEquals(ConversionStatus.PENDING, orig.status());
+		assertEquals("cosm-quarantine-local", orig.storageBucket());
+		assertNotNull(orig.storageObjectKey());
+		assertEquals("thumbnail_png", thumb.typeName());
+		assertEquals(ConversionStatus.PENDING, thumb.status());
+		assertEquals("cosm-verified-local", thumb.storageBucket());
+		assertNull(thumb.storageObjectKey());
+
+		CreateUploadSessionResponse jpegSession = service.createUploadSession(
+				SPACE_ID, new CreateUploadSessionRequest("pic.jpeg", "image/jpeg", 1024L));
+		assertEquals("image/jpeg", jpegSession.upload().requiredHeaders().get("Content-Type"));
+		CreateUploadSessionResponse webpSession = service.createUploadSession(
+				SPACE_ID, new CreateUploadSessionRequest("pic.webp", "image/webp", 2048L));
+		assertEquals("image/webp", webpSession.upload().requiredHeaders().get("Content-Type"));
+	}
+
+	@Test
+	void validatesUploadSessionInputsAndAvoidsDbTransactionWhenSigningFails() {
+		AtomicInteger txCount = new AtomicInteger(0);
+		List<String> operations = new ArrayList<>();
+		StorageSignedUrlSigner failingSigner = request -> {
+			throw new IllegalStateException("IAM signBlob unavailable");
+		};
+		ObjectIngestionService service = new ObjectIngestionService(
+				new StubSpaceRepository(),
+				new CosmObjectRepository(null, objectMapper) {
+					@Override
+					public void insertObjectWithTypes(CosmObject object, List<ObjectType> types) {
+						operations.add("insertObjectWithTypes");
+					}
+				},
+				failingSigner,
+				new TransactionTemplate(new CountingTransactionManager(txCount, operations)),
+				testProperties()
+		);
+
+		assertThrows(BadRequestException.class, () -> service.createUploadSession(SPACE_ID, null));
+		assertThrows(ResourceNotFoundException.class, () -> service.createUploadSession(
+				UUID.fromString("99999999-9999-9999-9999-999999999999"),
+				new CreateUploadSessionRequest("a.png", "image/png", 100L)));
+		assertThrows(BadRequestException.class, () -> service.createUploadSession(
+				SPACE_ID, new CreateUploadSessionRequest("a.png", "image/png", 0L)));
+		assertThrows(PayloadTooLargeException.class, () -> service.createUploadSession(
+				SPACE_ID, new CreateUploadSessionRequest("a.png", "image/png", 1024L * 1024L + 1L)));
+		assertThrows(UnsupportedMediaFormatException.class, () -> service.createUploadSession(
+				SPACE_ID, new CreateUploadSessionRequest("a.html", "text/html", 100L)));
+		assertThrows(BadRequestException.class, () -> service.createUploadSession(
+				SPACE_ID, new CreateUploadSessionRequest("a.jpg", "image/png", 100L)));
+		assertThrows(StorageUploadException.class, () -> service.createUploadSession(
+				SPACE_ID, new CreateUploadSessionRequest("a.png", "image/png", 100L)));
+		assertEquals(0, txCount.get(), "No DB transaction should start when validation or signing fails");
+		assertTrue(operations.isEmpty());
 	}
 
 	private static final class StubSpaceRepository extends SpaceRepository {
@@ -237,25 +169,9 @@ class ObjectIngestionServiceTest {
 		@Override
 		public Optional<Space> findById(UUID id) {
 			if (SPACE_ID.equals(id)) {
-				Instant now = Instant.parse("2026-12-30T00:00:00Z");
-				return Optional.of(new Space(SPACE_ID, "default", "Default Space", now, now));
+				return Optional.of(new Space(SPACE_ID, "default", "Default Space", FIXED_NOW, FIXED_NOW));
 			}
 			return Optional.empty();
-		}
-	}
-
-	private record RecordingStorageClient(List<String> operations, boolean failDelete) implements StorageClient {
-		@Override
-		public void uploadObject(String bucket, String objectKey, String contentType, byte[] content) {
-			operations.add("uploadObject");
-		}
-
-		@Override
-		public void deleteObject(String bucket, String objectKey) {
-			operations.add("deleteObject");
-			if (failDelete) {
-				throw new RuntimeException("GCS delete failed");
-			}
 		}
 	}
 

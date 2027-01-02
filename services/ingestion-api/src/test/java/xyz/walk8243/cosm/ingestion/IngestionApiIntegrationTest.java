@@ -1,17 +1,14 @@
 package xyz.walk8243.cosm.ingestion;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpServer;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import java.net.URLDecoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -21,7 +18,6 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.AfterAll;
@@ -85,7 +81,6 @@ class IngestionApiIntegrationTest {
 	};
 
 	private static final ObjectMapper JSON = JsonMapper.builder().build();
-	private static final Map<String, byte[]> STORED_OBJECTS = new ConcurrentHashMap<>();
 	private static final List<String> PUBLISHED_JOBS = new CopyOnWriteArrayList<>();
 	private static final List<QueuedResult> RESULT_QUEUE = new CopyOnWriteArrayList<>();
 	private static final List<QueuedRawMessage> DLQ_QUEUE = new CopyOnWriteArrayList<>();
@@ -95,7 +90,6 @@ class IngestionApiIntegrationTest {
 	private static final List<String> DLQ_ACKNOWLEDGED_IDS = new CopyOnWriteArrayList<>();
 	private static final List<String> SCAN_RESULT_ACKED_IDS = new CopyOnWriteArrayList<>();
 	private static final List<String> SCAN_DLQ_ACKED_IDS = new CopyOnWriteArrayList<>();
-	private static final AtomicBoolean FAIL_STORAGE = new AtomicBoolean(false);
 	private static final AtomicBoolean FAIL_PUBLISH = new AtomicBoolean(false);
 	private static final HttpServer FAKE_GCP = startFakeGcpServer();
 
@@ -151,7 +145,6 @@ class IngestionApiIntegrationTest {
 		jdbcClient.sql("DELETE FROM spaces WHERE id <> :defaultId")
 				.param("defaultId", DEFAULT_SPACE_ID)
 				.update();
-		STORED_OBJECTS.clear();
 		PUBLISHED_JOBS.clear();
 		RESULT_QUEUE.clear();
 		DLQ_QUEUE.clear();
@@ -161,7 +154,6 @@ class IngestionApiIntegrationTest {
 		DLQ_ACKNOWLEDGED_IDS.clear();
 		SCAN_RESULT_ACKED_IDS.clear();
 		SCAN_DLQ_ACKED_IDS.clear();
-		FAIL_STORAGE.set(false);
 		FAIL_PUBLISH.set(false);
 	}
 
@@ -218,8 +210,8 @@ class IngestionApiIntegrationTest {
 		assertEquals("video-studio", spaces.get(2).path("slug").asString());
 		assertEquals(quotaBytes, spaces.get(2).path("maxStorageBytes").asLong());
 
-		// Verify uploading an image to the newly created Space works and stays isolated from default Space
-		JsonNode createdObj = uploadMultipart(quotaSpaceId, "studio.png", "image/png", MINIMAL_PNG, 201);
+		// Verify creating an object via upload-session + clean scan works in the new Space and stays isolated from default Space
+		JsonNode createdObj = createCleanObjectViaSession(quotaSpaceId, "studio.png", "image/png", MINIMAL_PNG.length);
 		assertEquals(quotaSpaceId.toString(), createdObj.path("spaceId").asString());
 		assertEquals(1, getJson("/api/v1/spaces/" + quotaSpaceId + "/objects").size());
 		assertEquals(0, getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects").size());
@@ -279,7 +271,7 @@ class IngestionApiIntegrationTest {
 
 	@Test
 	void uploadsImagesPublishesJobsAndAppliesReadyAndFailedResultsIdempotently() throws Exception {
-		JsonNode pngCreated = uploadMultipart(DEFAULT_SPACE_ID, "sample.png", "image/png", MINIMAL_PNG, 201);
+		JsonNode pngCreated = createCleanObjectViaSession(DEFAULT_SPACE_ID, "sample.png", "image/png", MINIMAL_PNG.length);
 		String objectId = pngCreated.path("id").asString();
 		assertEquals("active", pngCreated.path("status").asString());
 
@@ -293,9 +285,9 @@ class IngestionApiIntegrationTest {
 		String expectedOriginalKey = DEFAULT_SPACE_ID + "/" + objectId + "/original/"
 				+ original.path("jobId").asString() + "/sample.png";
 		assertEquals(expectedOriginalKey, original.path("storageObjectKey").asString());
-		assertArrayEquals(MINIMAL_PNG, STORED_OBJECTS.get(expectedOriginalKey));
+		assertEquals("cosm-verified-local", original.path("storageBucket").asString());
 
-		assertEquals(0, PUBLISHED_JOBS.size(), "Upload request must enqueue to outbox instead of publishing synchronously");
+		assertEquals(0, PUBLISHED_JOBS.size(), "Clean scan must enqueue to outbox instead of publishing synchronously");
 		assertEquals(1, outboxRelayPoller.pollOnce());
 		assertEquals(1, PUBLISHED_JOBS.size());
 		JsonNode job = JSON.readTree(PUBLISHED_JOBS.get(0));
@@ -341,9 +333,9 @@ class IngestionApiIntegrationTest {
 		assertEquals(320, readyThumb.path("metadata").path("width").asInt());
 		assertEquals(240, readyThumb.path("metadata").path("height").asInt());
 
-		// JPEG & WebP uploads + failed conversion result path
-		uploadMultipart(DEFAULT_SPACE_ID, "photo.jpg", "image/jpeg", MINIMAL_JPEG, 201);
-		JsonNode webpCreated = uploadMultipart(DEFAULT_SPACE_ID, "pic.webp", "image/webp", MINIMAL_WEBP, 201);
+		// JPEG & WebP sessions + failed conversion result path
+		createCleanObjectViaSession(DEFAULT_SPACE_ID, "photo.jpg", "image/jpeg", MINIMAL_JPEG.length);
+		JsonNode webpCreated = createCleanObjectViaSession(DEFAULT_SPACE_ID, "pic.webp", "image/webp", MINIMAL_WEBP.length);
 		assertEquals(2, outboxRelayPoller.pollOnce());
 		String webpObjectId = webpCreated.path("id").asString();
 		String webpJobId = findType(webpCreated.path("types"), "thumbnail_png").path("jobId").asString();
@@ -377,20 +369,17 @@ class IngestionApiIntegrationTest {
 	}
 
 	@Test
-	void rejectsInvalidUploadsAndBuffersOutboxDuringTransientPublishOutage() throws Exception {
-		uploadMultipart(DEFAULT_SPACE_ID, "empty.png", "image/png", new byte[0], 400);
-		uploadMultipart(DEFAULT_SPACE_ID, "fake.png", "image/png", "not-a-png".getBytes(StandardCharsets.UTF_8), 415);
+	void rejectsLegacyMultipartEndpointAndBuffersOutboxDuringTransientPublishOutage() throws Exception {
+		// Phase 1 legacy multipart POST /api/v1/spaces/{spaceId}/objects must be rejected with 405.
+		HttpResponse<String> legacyRes = postJson(
+				"/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects",
+				"{}");
+		assertEquals(405, legacyRes.statusCode(), legacyRes::body);
+		assertEquals("method_not_allowed", JSON.readTree(legacyRes.body()).path("error").asString());
 
-		byte[] oversized = new byte[10 * 1024 * 1024 + 1];
-		System.arraycopy(MINIMAL_PNG, 0, oversized, 0, MINIMAL_PNG.length);
-		uploadMultipart(DEFAULT_SPACE_ID, "big.png", "image/png", oversized, 413);
-
-		UUID unknownSpace = UUID.fromString("99999999-9999-9999-9999-999999999999");
-		uploadMultipart(unknownSpace, "sample.png", "image/png", MINIMAL_PNG, 404);
-
-		// When Pub/Sub publish fails transiently, upload still returns 201 and the outbox retries after recovery.
+		// When Pub/Sub publish fails transiently, clean scan still commits outbox and retries after recovery.
 		FAIL_PUBLISH.set(true);
-		JsonNode bufferedCreated = uploadMultipart(DEFAULT_SPACE_ID, "pubretry.png", "image/png", MINIMAL_PNG, 201);
+		JsonNode bufferedCreated = createCleanObjectViaSession(DEFAULT_SPACE_ID, "pubretry.png", "image/png", MINIMAL_PNG.length);
 		String bufferedObjectId = bufferedCreated.path("id").asString();
 		assertEquals("pending", findType(bufferedCreated.path("types"), "thumbnail_png").path("status").asString());
 		assertNull(findType(bufferedCreated.path("types"), "missing_type"));
@@ -406,15 +395,6 @@ class IngestionApiIntegrationTest {
 		assertEquals(1, PUBLISHED_JOBS.size());
 		JsonNode publishedJob = JSON.readTree(PUBLISHED_JOBS.get(0));
 		assertEquals(bufferedObjectId, publishedJob.path("objectId").asString());
-
-		// When Cloud Storage upload fails, API returns 502 and does not create an orphan DB record.
-		FAIL_STORAGE.set(true);
-		JsonNode storageErr = uploadMultipart(DEFAULT_SPACE_ID, "storagefail.png", "image/png", MINIMAL_PNG, 502);
-		assertEquals("storage_upload_failed", storageErr.path("error").asString());
-		JsonNode listAfterStorageFail = getJson("/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects");
-		for (JsonNode obj : listAfterStorageFail) {
-			assertTrue(!"storagefail.png".equals(obj.path("name").asString()));
-		}
 	}
 
 	@Test
@@ -422,7 +402,7 @@ class IngestionApiIntegrationTest {
 		try (HttpClient client = HttpClient.newHttpClient()) {
 			HttpResponse<String> preflight = client.send(
 					HttpRequest.newBuilder()
-							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects"))
+							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/" + DEFAULT_SPACE_ID + "/objects/upload-sessions"))
 							.method("OPTIONS", HttpRequest.BodyPublishers.noBody())
 							.header("Origin", "http://localhost:3000")
 							.header("Access-Control-Request-Method", "POST")
@@ -483,7 +463,7 @@ class IngestionApiIntegrationTest {
 	@Test
 	void enforcesMonotonicProcessingTransitionsAndAppliesDlqFailuresWithPoisonIsolation() throws Exception {
 		// 1. Normal progression: pending -> processing -> ready, then ignore delayed processing and late DLQ.
-		JsonNode normalCreated = uploadMultipart(DEFAULT_SPACE_ID, "monotonic.png", "image/png", MINIMAL_PNG, 201);
+		JsonNode normalCreated = createCleanObjectViaSession(DEFAULT_SPACE_ID, "monotonic.png", "image/png", MINIMAL_PNG.length);
 		String normalObjectId = normalCreated.path("id").asString();
 		String normalJobId = findType(normalCreated.path("types"), "thumbnail_png").path("jobId").asString();
 		String normalTargetKey = DEFAULT_SPACE_ID + "/" + normalObjectId + "/thumbnail_png/"
@@ -532,7 +512,7 @@ class IngestionApiIntegrationTest {
 		DLQ_QUEUE.add(new QueuedRawMessage("dlq-ack-ready", "d0", normalPayloadB64, Map.of()));
 
 		// 2. Direct pending -> ready (skipping processing), followed by delayed processing.
-		JsonNode skipCreated = uploadMultipart(DEFAULT_SPACE_ID, "skip-proc.png", "image/png", MINIMAL_PNG, 201);
+		JsonNode skipCreated = createCleanObjectViaSession(DEFAULT_SPACE_ID, "skip-proc.png", "image/png", MINIMAL_PNG.length);
 		String skipObjectId = skipCreated.path("id").asString();
 		String skipJobId = findType(skipCreated.path("types"), "thumbnail_png").path("jobId").asString();
 		RESULT_QUEUE.add(new QueuedResult("ack-skip-ready", "r4", JSON.writeValueAsString(Map.of(
@@ -549,7 +529,7 @@ class IngestionApiIntegrationTest {
 		assertEquals("ready", findType(skipView.path("types"), "thumbnail_png").path("status").asString());
 
 		// 3. DLQ auto-failed from pending via partial JSON (non-object params).
-		JsonNode partialCreated = uploadMultipart(DEFAULT_SPACE_ID, "dlq-partial.png", "image/png", MINIMAL_PNG, 201);
+		JsonNode partialCreated = createCleanObjectViaSession(DEFAULT_SPACE_ID, "dlq-partial.png", "image/png", MINIMAL_PNG.length);
 		String partialObjectId = partialCreated.path("id").asString();
 		String partialJobId = findType(partialCreated.path("types"), "thumbnail_png").path("jobId").asString();
 		String partialB64 = Base64.getEncoder().encodeToString(
@@ -557,7 +537,7 @@ class IngestionApiIntegrationTest {
 		DLQ_QUEUE.add(new QueuedRawMessage("dlq-ack-partial", "d1", partialB64, Map.of()));
 
 		// 4. DLQ auto-failed from processing via corrupted Base64 + attributes.jobId fallback.
-		JsonNode corruptCreated = uploadMultipart(DEFAULT_SPACE_ID, "dlq-corrupt.png", "image/png", MINIMAL_PNG, 201);
+		JsonNode corruptCreated = createCleanObjectViaSession(DEFAULT_SPACE_ID, "dlq-corrupt.png", "image/png", MINIMAL_PNG.length);
 		String corruptObjectId = corruptCreated.path("id").asString();
 		String corruptJobId = findType(corruptCreated.path("types"), "thumbnail_png").path("jobId").asString();
 		RESULT_QUEUE.add(new QueuedResult("ack-corrupt-proc", "r6", JSON.writeValueAsString(Map.of(
@@ -779,30 +759,32 @@ class IngestionApiIntegrationTest {
 		}
 	}
 
-	private JsonNode uploadMultipart(UUID spaceId, String filename, String contentType, byte[] data, int expectedStatus)
+	private JsonNode createCleanObjectViaSession(UUID spaceId, String filename, String contentType, long sizeBytes)
 			throws Exception {
-		String boundary = "----CosmTestBoundary";
-		ByteArrayOutputStream out = new ByteArrayOutputStream();
-		out.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
-		out.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n")
-				.getBytes(StandardCharsets.UTF_8));
-		out.write(("Content-Type: " + contentType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
-		out.write(data);
-		out.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
-
-		try (HttpClient client = HttpClient.newHttpClient()) {
-			HttpResponse<String> response = client.send(
-					HttpRequest.newBuilder()
-							.uri(URI.create("http://localhost:" + port + "/api/v1/spaces/" + spaceId + "/objects"))
-							.header("Content-Type", "multipart/form-data; boundary=" + boundary)
-							.POST(HttpRequest.BodyPublishers.ofByteArray(out.toByteArray()))
-							.build(),
-					HttpResponse.BodyHandlers.ofString()
-			);
-			assertEquals(expectedStatus, response.statusCode(),
-					() -> "Unexpected status for " + filename + ": " + response.body());
-			return JSON.readTree(response.body());
-		}
+		String body = JSON.writeValueAsString(Map.of(
+				"filename", filename,
+				"contentType", contentType,
+				"sizeBytes", sizeBytes
+		));
+		HttpResponse<String> sessionRes = postJson("/api/v1/spaces/" + spaceId + "/objects/upload-sessions", body);
+		assertEquals(201, sessionRes.statusCode(), () -> "Unexpected status for " + filename + ": " + sessionRes.body());
+		JsonNode session = JSON.readTree(sessionRes.body());
+		String objectId = session.path("objectId").asString();
+		String originalJobId = session.path("originalJobId").asString();
+		String objectKey = session.path("objectKey").asString();
+		String cleanEvent = JSON.writeValueAsString(Map.ofEntries(
+				Map.entry("jobId", originalJobId),
+				Map.entry("spaceId", spaceId.toString()),
+				Map.entry("objectId", objectId),
+				Map.entry("bucket", "cosm-verified-local"),
+				Map.entry("objectKey", objectKey),
+				Map.entry("status", "clean"),
+				Map.entry("contentType", contentType),
+				Map.entry("sizeBytes", sizeBytes)
+		));
+		SCAN_RESULT_QUEUE.add(new QueuedResult("auto-clean-" + objectId, "auto-" + objectId, cleanEvent));
+		assertEquals(1, scanResultPoller.pollOnce());
+		return getJson("/api/v1/spaces/" + spaceId + "/objects/" + objectId);
 	}
 
 	private static JsonNode findType(JsonNode typesArray, String typeName) {
@@ -817,17 +799,6 @@ class IngestionApiIntegrationTest {
 	private static HttpServer startFakeGcpServer() {
 		try {
 			HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-			server.createContext("/upload/storage/v1/b/", exchange -> {
-				String query = exchange.getRequestURI().getRawQuery();
-				String name = extractQueryParam(query, "name");
-				byte[] body = exchange.getRequestBody().readAllBytes();
-				if (FAIL_STORAGE.get()) {
-					sendJson(exchange, 500, "{\"error\":\"simulated storage failure\"}");
-					return;
-				}
-				STORED_OBJECTS.put(name, body);
-				sendJson(exchange, 200, "{\"name\":\"" + name + "\"}");
-			});
 			server.createContext("/v1/projects/cosm-local/topics/cosm-conversion-jobs:publish", exchange -> {
 				byte[] body = exchange.getRequestBody().readAllBytes();
 				if (FAIL_PUBLISH.get()) {
@@ -959,19 +930,6 @@ class IngestionApiIntegrationTest {
 		catch (IOException ex) {
 			throw new IllegalStateException("Failed to start fake GCP server", ex);
 		}
-	}
-
-	private static String extractQueryParam(String rawQuery, String key) {
-		if (rawQuery == null) {
-			return "";
-		}
-		for (String part : rawQuery.split("&")) {
-			String[] kv = part.split("=", 2);
-			if (kv.length == 2 && key.equals(kv[0])) {
-				return URLDecoder.decode(kv[1], StandardCharsets.UTF_8);
-			}
-		}
-		return "";
 	}
 
 	private static void sendJson(com.sun.net.httpserver.HttpExchange exchange, int status, String json)
